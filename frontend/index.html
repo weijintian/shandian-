@@ -1,0 +1,526 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>声浪获客 AI · KTV 社媒全链路获客与视频矩阵系统</title>
+  <link rel="stylesheet" href="/static/styles.css?v=3" />
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.7/dist/chart.umd.min.js"></script>
+</head>
+<body>
+  <!-- 登录页 -->
+  <div id="login-view" class="login-wrap">
+    <div class="login-box">
+      <div class="brand-badge">
+        <svg width="25" height="25" viewBox="0 0 24 24" stroke="white" stroke-width="2.5" stroke-linecap="round" aria-hidden="true"><path d="M3 10v4M7.5 6v12M12 3v18M16.5 8v8M21 10v4"/></svg>
+      </div>
+      <div class="login-logo">声浪获客 AI 工作台</div>
+      <div class="login-sub">登录以管理门店线索、客户与内容</div>
+      <div class="form-group">
+        <label for="login-username">员工账号</label>
+        <input id="login-username" type="text" autocomplete="username" placeholder="请输入账号" />
+      </div>
+      <div class="form-group">
+        <label for="login-password">登录密码</label>
+        <div class="pass"><input id="login-password" type="password" autocomplete="current-password" placeholder="请输入密码" onkeyup="if(event.key==='Enter') handleLogin()" /><button type="button" id="reveal" aria-controls="login-password" onclick="togglePassword()">显示</button></div>
+      </div>
+      <button class="btn btn-primary" style="width:100%;margin-top:8px;padding:11px;" onclick="handleLogin()">进入工作台</button>
+
+    </div>
+  </div>
+
+  <!-- 主应用 -->
+  <div id="app-view" class="app-layout hidden">
+    <aside class="sidebar">
+      <div class="sidebar-brand">
+        <div class="sidebar-brand-icon">
+          <svg width="25" height="25" viewBox="0 0 24 24" stroke="white" stroke-width="2.5" stroke-linecap="round" aria-hidden="true"><path d="M3 10v4M7.5 6v12M12 3v18M16.5 8v8M21 10v4"/></svg>
+        </div>
+        <div>
+          <h1>声浪获客 AI</h1>
+          <span>KTV 社媒增长引擎</span>
+        </div>
+      </div>
+
+      <div class="nav-group-label">获客增长</div>
+      <div role="button" tabindex="0" class="nav-item active" data-tab="dashboard" onclick="switchTab('dashboard')">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="7" height="9" rx="1"/><rect x="14" y="3" width="7" height="5" rx="1"/><rect x="14" y="12" width="7" height="9" rx="1"/><rect x="3" y="16" width="7" height="5" rx="1"/></svg>
+        门店概览
+      </div>
+      <div role="button" tabindex="0" class="nav-item" data-tab="radar" onclick="switchTab('radar')">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="5"/><path d="M12 12 18 6"/></svg>
+        线索雷达
+      </div>
+      <div role="button" tabindex="0" class="nav-item" data-tab="leads" onclick="switchTab('leads')">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>
+        客户跟进
+      </div>
+      <div role="button" tabindex="0" class="nav-item" data-tab="dm" onclick="switchTab('dm')">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
+        私信客服
+      </div>
+
+      <div class="nav-group-label" style="margin-top:10px;">内容与配置</div>
+      <div role="button" tabindex="0" class="nav-item" data-tab="video" onclick="switchTab('video')">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="4" width="20" height="16" rx="2"/><polygon points="10 9 15 12 10 15 10 9"/></svg>
+        视频工厂
+      </div>
+      <div role="button" tabindex="0" class="nav-item" data-tab="settings" onclick="switchTab('settings')">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+        门店设置
+      </div>
+
+      <div class="sidebar-footer">
+        <div class="user-card">
+          <div class="user-avatar" id="user-avatar-letter">管</div>
+          <div style="flex:1;min-width:0;">
+            <div style="font-size:13px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;" id="current-user-label">管理员</div>
+            <div style="font-size:11px;color:var(--text-muted);" id="current-role-badge">admin</div>
+          </div>
+        </div>
+        <button class="btn btn-secondary btn-sm" style="width:100%;" onclick="handleLogout()">退出登录</button>
+      </div>
+    </aside>
+
+    <div class="main-wrapper">
+      <!-- 顶部全局指挥栏 -->
+      <header class="topbar">
+        <div class="topbar-left">
+          <span class="topbar-title" id="topbar-page-title">门店概览</span>
+          <span class="store-pill" id="topbar-store-pill">星耀派对KTV</span>
+          <span class="status-pill" id="topbar-llm-pill"><span class="status-dot"></span> AI 引擎就绪</span>
+        </div>
+        <div class="flex-row">
+          <button class="btn btn-secondary btn-sm" onclick="switchTab('video')">创作视频</button>
+          <button class="btn btn-primary btn-sm" onclick="openSearchPanel()">＋ 搜索获客</button>
+        </div>
+      </header>
+
+      <main class="main-content">
+        <!-- 1. 门店概览 -->
+        <section id="tab-dashboard">
+          <div class="overview"><h2>获客概况</h2><span id="overview-date"></span></div><div class="grid-4" id="kpi-cards"></div>
+
+          <div class="grid-chart" style="margin-top:18px;">
+            <div class="card" style="margin-bottom:0;">
+              <div class="card-header">
+                <div>
+                  <div class="card-title">优先跟进</div>
+                  <div class="card-sub">近 1 小时 · 待处理的 A / B 级抖音评论</div>
+                </div>
+                <button class="btn btn-secondary btn-sm" onclick="openSegment(1,'douyin','',true,0,60)">查看近期 →</button>
+              </div>
+              <div id="hot-leads-feed"></div>
+            </div>
+            <div class="card" style="margin-bottom:0;">
+              <div class="card-header">
+                <div class="card-title">转化漏斗</div><div class="card-sub">各阶段占累计线索的比例</div>
+              </div>
+              <div id="funnel-box"></div>
+              <div style="border-top:1px solid var(--border-subtle);margin-top:14px;padding-top:12px;" ><h4>渠道状态</h4><div id="platform-status-list"></div></div>
+            </div>
+          </div>
+        <div class="grid-chart">
+            <div class="card" style="margin-bottom:0;">
+              <div class="card-header">
+                <div>
+                  <div class="card-title">近 7 天社媒线索与高意向趋势</div>
+                  <div class="card-sub">每日新增线索与 A、B 级客户数量</div>
+                </div>
+              </div>
+              <div style="height:240px;"><canvas id="trendChart"></canvas></div>
+            </div>
+            <div class="card" style="margin-bottom:0;">
+              <div class="card-header">
+                <div>
+                  <div class="card-title">消费场景分布</div>
+                  <div class="card-sub">AI 自动提炼客户真实到店目的</div>
+                </div>
+              </div>
+              <div style="height:240px;display:flex;align-items:center;justify-content:center;"><canvas id="sceneChart"></canvas></div>
+            </div>
+          </div>
+
+          </section>
+
+        <!-- 2. 抖音线索雷达与矩阵账号 -->
+        <section id="tab-radar" class="hidden">
+          <div class="subtabs">
+            <button class="subtab-btn active" id="radar-st-tasks" onclick="switchRadarSub('tasks')">同城监控雷达</button>
+            <button class="subtab-btn" id="radar-st-browser" onclick="switchRadarSub('browser')">抖音采集浏览器</button>
+            <button class="subtab-btn" id="radar-st-accounts" onclick="switchRadarSub('accounts')">抖音矩阵账号与防风控配额</button>
+            <button class="subtab-btn" id="radar-st-import" onclick="switchRadarSub('import')">手动批量导入评论</button>
+          </div>
+
+          <div id="radar-pane-browser" class="hidden">
+            <div class="card">
+              <div class="card-header"><div class="card-title">抖音自动获客</div><span class="badge badge-platform" id="edge-state">尚未连接</span></div>
+              <div class="edge-steps">
+                <div><b>01</b>搜索作品<small>例如 天津 KTV、生日包厢 或团建</small></div>
+                <div><b>02</b>开启自动采集<small>在内置浏览器里扫码或完成验证</small></div>
+                <div><b>03</b>自动整理线索<small>任务单独计时，关闭网页后继续运行</small></div>
+              </div>
+              <label for="edge-link" class="rule-title">作品搜索词或链接</label>
+              <div class="flex-row">
+                <select id="auto-kind" aria-label="监控目标" style="width:138px" onchange="chooseKind(this.value)"><option value="keyword">关键词搜索</option><option value="video">指定作品</option></select>
+                <input id="edge-link" aria-label="关键词或作品链接" value="KTV" placeholder="例如 天津 KTV" maxlength="2048">
+                <select id="auto-mode" aria-label="采集方式" style="width:160px"><option value="browser">内置 Chrome</option><option value="api">授权采集 API</option></select>
+              </div>
+              <label class="rule-title" for="comment-terms">评论关键词 <small>只匹配评论正文，任意一个即可。用逗号分隔，留空不限。</small></label>
+              <div class="flex-row">
+                <input id="comment-terms" style="flex:1;min-width:210px" maxlength="300" value="多少钱，价格，怎么订，订房，预订，预约，有包厢，低消，地址，在哪，怎么联系，团购" placeholder="例：多少钱，怎么订，在哪">
+                <button class="btn btn-primary" id="auto-start" onclick="startAuto()">开启自动采集</button>
+              </div><div class="flex-row" style="margin-top:14px">
+                <button class="btn btn-secondary" onclick="edgeAction('view')">打开内置浏览器</button>
+                <button class="btn btn-secondary" onclick="edgeAction('status')">刷新状态</button>
+                <button class="btn btn-secondary" onclick="edgeAction('close')">释放浏览器</button>
+              </div>
+              <p id="edge-info" role="status">仅本机管理员可操作。浏览器使用独立配置，登录有效期由抖音决定。</p>
+              <div class="card-sub">收起画面或退出工作台不会停止任务。释放浏览器后，到期的任务会重新启动它。API 模式需先配置授权采集服务。浏览器每轮最多检查 3 部作品、入库最多 20 条评论。自动分析入库，私信由员工确认发送。</div>
+            </div>
+            <section class="card" id="screen-box" hidden>
+              <div class="card-header"><div><div class="card-title">内置浏览器</div><div class="card-sub" id="screen-status" role="status">准备连接</div></div>
+                <div class="flex-row">
+                  <button class="btn btn-secondary btn-sm" onclick="edgeAction('open')">打开主页或链接</button>
+                  <button class="btn btn-secondary btn-sm" onclick="edgeAction('search')">搜索上方关键词</button>
+                  <button class="btn btn-secondary btn-sm" onclick="refreshScreen()">刷新画面</button>
+                  <button class="btn btn-secondary btn-sm" onclick="hideScreen()">收起画面</button>
+                </div>
+              </div>
+              <div class="screen-stage"><img alt="抖音采集浏览器画面" id="screen-img" draggable="false" hidden></div>
+              <div class="card-sub">可以点击、滚动或拖动。请用抖音 App 扫码登录。验证完成后，在相应任务上点击「恢复」。</div>
+            </section>
+            <div class="card"><div class="card-header"><div class="card-title">自动采集任务</div><button class="btn btn-secondary btn-sm" onclick="loadRadarTasks()">更新列表</button></div><div id="watch-summary" role="status" hidden></div><div id="auto-list">暂无任务</div></div>
+            <details class="card" id="run-log" ontoggle="if(this.open)loadHistory()"><summary>最近运行记录 · 保留 7 天</summary><div id="run-items"></div></details>
+            <section class="card" hidden id="raw-box">
+              <div class="card-header"><div class="card-title" id="raw-title">评论原文</div><button class="btn btn-secondary btn-sm" onclick="document.getElementById('raw-box').hidden=true">收起</button></div>
+              <div class="card-sub" id="raw-summary"></div>
+              <div class="flex-row" style="margin:12px 0"><select id="raw-filter" style="width:155px" onchange="drawBatch()"><option value="all">全部已读</option><option value="hits">命中关键词</option><option value="miss">未命中</option><option value="hour">近 1 小时</option></select><input style="max-width:280px" placeholder="在评论正文中搜索" id="raw-query" oninput="drawBatch()"></div>
+              <div id="raw-list"></div>
+            </section>
+            <div class="card">
+              <div class="card-header"><div class="card-title">手动预览（可选）</div><button class="btn btn-primary" onclick="edgeAction('read')">读取当前作品评论</button></div>
+              <div id="edge-preview">暂无预览，打开作品后点击读取。</div>
+              <div class="flex-between" id="edge-save" hidden><label><input type="checkbox" id="edge-all"> 全选</label><button class="btn btn-primary" id="edge-submit" onclick="edgeAction('save')">分析并导入</button></div>
+              <button class="btn btn-secondary" id="edge-results" hidden onclick="openSegment(1,'douyin',edgeData.url)">查看该作品高意向客户 →</button>
+            </div>
+          </div>
+          <!-- 子页1：监控雷达 -->
+          <div id="radar-pane-tasks">
+            <div class="action-strip"><button class="btn btn-primary btn-sm" onclick="openSearchPanel()">登录 / API 自动采集</button><span>需要登录才能看到评论？可在自动采集面板输入关键词或链接。</span><button class="btn btn-secondary btn-sm" onclick="switchRadarSub('import')">导入评论</button><button class="btn btn-primary btn-sm" onclick="openSegment(1,'douyin','',true)">待跟进高意向</button></div>
+            <div class="card">
+              <div class="card-header">
+                <div class="card-title">视频评论监控</div>
+                <span class="card-sub">每次最多读取 20 条，自动识别 A / B 级客户</span>
+              </div>
+              <div class="flex-row">
+                <select id="radar-platform" style="width:160px;">
+                  <option value="douyin">抖音</option>
+                  <option value="xiaohongshu">小红书（预留测试）</option>
+                  <option value="kuaishou">快手（预留测试）</option>
+                </select>
+                <select id="radar-type" style="width:155px;">
+                  <option value="keyword">同城搜索关键词</option>
+                  <option value="account">同城竞品/探店号</option>
+                  <option value="video" selected>指定视频链接</option>
+                </select>
+                <input id="radar-target" style="flex:2;min-width:200px;" placeholder="粘贴抖音视频链接或分享文本" />
+                <input id="radar-city" style="width:130px;" placeholder="城市(默认门店)" />
+                <button class="btn btn-primary" onclick="createRadarTask()">添加任务</button>
+              </div>
+            </div>
+
+            <div class="card">
+              <div class="card-header">
+                <div class="card-title">监控任务</div>
+              </div>
+              <table>
+                <thead>
+                  <tr><th>平台</th><th>类型</th><th>监控目标</th><th>同城范围</th><th>累计捕获</th><th>最近扫描</th><th>操作</th></tr>
+                </thead>
+                <tbody id="radar-task-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <!-- 子页2：矩阵账号 -->
+          <div id="radar-pane-accounts" class="hidden">
+            <div class="card">
+              <div class="card-header">
+                <div>
+                  <div class="card-title">添加抖音/社媒矩阵账号（防风控配额管控）</div>
+                  <div class="card-sub">建议蓝V主号承接私信与团购，员工号低频评论截流（每日 30~40 条以内更安全）</div>
+                </div>
+              </div>
+              <div class="flex-row">
+                <select id="acc-platform" style="width:120px;"><option value="douyin">抖音</option><option value="xiaohongshu">小红书</option><option value="kuaishou">快手</option></select>
+                <select id="acc-type" style="width:140px;"><option value="enterprise">蓝V企业号</option><option value="personal">员工矩阵号</option></select>
+                <input id="acc-name" style="flex:1.5;min-width:160px;" placeholder="账号名称（如：星耀KTV官方蓝V）" />
+                <input id="acc-poi" style="flex:1;" placeholder="绑定同城POI商圈" />
+                <input id="acc-limit" type="number" value="40" style="width:105px;" placeholder="日安全上限" />
+                <button class="btn btn-primary" onclick="createSocialAccount()">+ 添加账号</button>
+              </div>
+            </div>
+            <div class="grid-3" id="accounts-grid"></div>
+          </div>
+
+          <!-- 子页3：批量导入 -->
+          <div id="radar-pane-import" class="hidden">
+            <div class="card">
+              <div class="card-header">
+                <div>
+                  <div class="card-title">批量粘贴/导入评论并触发 AI 意向分析</div>
+                  <div class="card-sub">每行一条，格式：用户昵称|评论内容（也可直接粘贴评论文本）</div>
+                </div>
+              </div>
+              <input id="import-url" placeholder="来源视频链接（可选，方便返回原视频联系）" style="margin-bottom:12px"><textarea id="import-text" style="min-height:160px;" placeholder="小陈|请问这家在春熙路哪里？今晚8个人过生日还有中包吗？&#10;阿杰|音响效果好不好，有没有团购链接"></textarea>
+              <div style="margin-top:12px;">
+                <button class="btn btn-primary" onclick="batchImportLeads()">导入并启动 AI 分析</button>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- 3. 高意向 CRM 话术工作台（左右分栏专业版） -->
+        <section id="tab-leads" class="hidden">
+          <div class="action-strip"><button class="btn btn-primary btn-sm" onclick="openSegment(1,'douyin',videoFilter,true,searchFilter,60)">近期高意向待处理</button>
+<select id="filter-recent" aria-label="评论发布时间" style="width:158px" onchange="leadOffset=0;activeLeadId=null;loadLeads()"><option value="0">全部时间</option><option value="15">近 15 分钟</option><option value="60">近 1 小时</option><option value="180">近 3 小时</option><option value="1440">近 24 小时</option></select>
+<button id="recent-refresh" class="btn btn-secondary btn-sm" onclick="loadLeads()">刷新列表</button><button class="btn btn-secondary btn-sm" onclick="openSegment(0)">全部线索</button><span id="scope-label"></span></div>
+          <div class="card" style="padding:14px 18px;margin-bottom:16px;">
+            <div class="flex-between">
+              <div class="flex-row" style="flex:1;">
+                <select id="filter-platform" style="width:120px;" onchange="loadLeads()">
+                  <option value="all">全部平台</option><option value="douyin">抖音</option><option value="xiaohongshu">小红书</option><option value="kuaishou">快手</option>
+                </select>
+                <select id="filter-intent" style="width:135px;" onchange="loadLeads()">
+                  <option value="all">全部意向等级</option><option value="high">高意向 A + B</option><option value="A">A级 · 强意向</option><option value="B">B级 · 中意向</option><option value="C">C级 · 泛意向</option>
+                </select>
+                <select id="filter-status" style="width:135px;" onchange="loadLeads()">
+                  <option value="all">全部跟进阶段</option><option value="reached">已触达及后续</option><option value="retained">已留资及到店</option><option value="pending">待处理</option><option value="contacted">已触达</option><option value="wechat_added">已加微/留资</option><option value="visited">已到店核销</option><option value="invalid">无效过滤</option>
+                </select>
+                <input id="filter-q" style="flex:1;min-width:180px;max-width:300px;" placeholder="搜昵称、评论关键词、场景..." onkeyup="if(event.key==='Enter') loadLeads()" />
+                <button class="btn btn-secondary btn-sm" onclick="loadLeads()">筛选</button><button class="btn btn-secondary btn-sm" onclick="clearLeadFilters();loadLeads()">重置</button>
+              </div>
+              <button class="btn btn-success btn-sm" onclick="exportLeadsCSV()">导出 CSV</button>
+            </div>
+          </div>
+
+          <div class="crm-layout">
+            <div class="crm-list-panel">
+              <div style="padding:12px 14px;border-bottom:1px solid var(--border-subtle);font-size:12.5px;color:var(--text-secondary);" id="crm-list-count">线索列表</div>
+              <div id="lead-pages" class="flex-between"></div><div class="crm-list-scroll" id="crm-list-items"></div>
+            </div>
+            <div class="crm-detail-panel" id="crm-detail-panel">
+              <div style="text-align:center;color:var(--text-muted);padding:120px 20px;">请从左侧选择一位高意向客户查看 AI 分析与防风控话术</div>
+            </div>
+          </div>
+        </section>
+
+        <!-- 4. 企业号私信智能客服 -->
+        <section id="tab-dm" class="hidden">
+          <div class="grid-2">
+            <div class="card">
+              <div class="card-header">
+                <div>
+                  <div class="card-title">抖音企业号私信 AI 客服联调</div>
+                  <div class="card-sub">自动引用门店价格/地址/生日布置政策，并把高意向对话写入 CRM</div>
+                </div>
+              </div>
+              <div class="chat-box" id="dm-chat-box"></div>
+              <div class="flex-row" style="margin-bottom:10px;">
+                <button class="btn btn-secondary btn-sm" onclick="quickDM('今晚6个人过生日多少钱？有布置吗？')">问生日布置</button>
+                <button class="btn btn-secondary btn-sm" onclick="quickDM('你们门店地址在哪里？营业到几点？')">问地址时间</button>
+                <button class="btn btn-secondary btn-sm" onclick="quickDM('公司18人团建大包怎么收费，能开发票吗？')">问团建报价</button>
+              </div>
+              <div class="flex-row">
+                <input id="dm-input" style="flex:1;" placeholder="输入模拟抖音客户私信内容..." onkeyup="if(event.key==='Enter') sendSimulatedDM()" />
+                <button class="btn btn-primary" onclick="sendSimulatedDM()">发送测试</button>
+              </div>
+            </div>
+            <div class="card">
+              <div class="card-header"><div class="card-title">服务器企业号 Webhook 回调对接</div></div>
+              <p style="font-size:13px;color:var(--text-secondary);margin-bottom:12px;">
+                部署到云服务器后，将抖音开放平台 / 来客 / 第三方企业号客服推送指向以下地址，系统 24 小时自动接待并沉淀高意向客源：
+              </p>
+              <div class="quote-box" style="font-family:monospace;font-size:12.5px;">POST http://你的服务器IP或域名:8000/api/webhooks/douyin</div>
+              <pre style="background:#f3f7fe;border:1px solid var(--border-subtle);padding:14px;border-radius:10px;font-size:12px;overflow-x:auto;margin-top:12px;color:#425977;">{
+  "token": "ktv_douyin_webhook_2026",
+  "event_type": "dm",
+  "user_id": "dy_user_123",
+  "user_name": "小陈",
+  "content": "请问今晚还有中包吗？价格多少"
+}</pre>
+            </div>
+          </div>
+        </section>
+
+        <!-- 5. 视频工厂（分步工作流） -->
+        <section id="tab-video" class="hidden">
+          <div class="flex-between" style="margin-bottom:14px;">
+            <div class="subtabs" style="margin-bottom:0;">
+              <button class="subtab-btn active" id="vid-st-script" onclick="switchVideoSub('script')">① 爆款脚本创作</button>
+              <button class="subtab-btn" id="vid-st-remix" onclick="switchVideoSub('remix')">② 实拍 AI 混剪出片</button>
+              <button class="subtab-btn" id="vid-st-aigen" onclick="switchVideoSub('aigen')">③ 可灵 AI 生视频</button>
+              <button class="subtab-btn" id="vid-st-gallery" onclick="switchVideoSub('gallery')">④ 作品与脚本库</button>
+            </div>
+            <span id="ffmpeg-status-badge" class="badge badge-platform">检测渲染引擎...</span>
+          </div>
+
+          <!-- 子页1：脚本创作 -->
+          <div id="vid-pane-script">
+            <div class="grid-3">
+              <div class="template-card" onclick="applyScriptTemplate('生日派对','突出免费气球灯牌布置+全景巨幕拍照出片')">
+                <span class="badge badge-A" style="margin-bottom:8px;">高转化爆款</span>
+                <div style="font-weight:700;margin-bottom:4px;">生日派对网红房模板</div>
+                <div style="font-size:12px;color:var(--text-secondary);">适合周末/节假日，主攻年轻客群过生日预订中大包</div>
+              </div>
+              <div class="template-card" onclick="applyScriptTemplate('公司团建','突出20人豪华大包+独立洗手间+正规发票+酒水畅饮')">
+                <span class="badge badge-B" style="margin-bottom:8px;">高客单价</span>
+                <div style="font-weight:700;margin-bottom:4px;">公司团建豪华大包模板</div>
+                <div style="font-size:12px;color:var(--text-secondary);">适合周三~周五投放，精准吸引行政/HR 订大包</div>
+              </div>
+              <div class="template-card" onclick="applyScriptTemplate('深夜超值团购','突出人均几十块唱通宵+果盘酒水管够+无隐形消费')">
+                <span class="badge badge-platform" style="margin-bottom:8px;">拉满完播率</span>
+                <div style="font-weight:700;margin-bottom:4px;">深夜性价比欢唱模板</div>
+                <div style="font-size:12px;color:var(--text-secondary);">盘活夜间空房率，搭配同城 POI 与团购链接转化极快</div>
+              </div>
+            </div>
+
+            <div class="card">
+              <div class="card-header"><div class="card-title">AI 短视频编导台</div></div>
+              <div class="flex-row">
+                <div class="form-group" style="flex:1;"><label>营销场景</label>
+                  <select id="vid-scene">
+                    <option value="生日派对">生日派对（免费布置）</option>
+                    <option value="公司团建">公司团建（大包/可开票）</option>
+                    <option value="闺蜜/朋友聚会">闺蜜/朋友周末聚会</option>
+                    <option value="深夜超值团购">深夜超值团购</option>
+                    <option value="环境音响探店">JBL音响与网红环境探店</option>
+                  </select>
+                </div>
+                <div class="form-group" style="flex:1;"><label>目标平台</label>
+                  <select id="vid-platform"><option value="douyin">抖音同城</option><option value="xiaohongshu">小红书</option><option value="kuaishou">快手</option></select>
+                </div>
+              </div>
+              <div class="form-group"><label>补充卖点要求</label><input id="vid-notes" placeholder="例如：突出198元4小时含酒水果盘、地铁直达" /></div>
+              <button class="btn btn-primary" onclick="generateScript()">一键生成爆款脚本 + 分镜 + 可灵提示词</button>
+            </div>
+          </div>
+
+          <!-- 子页2：实拍混剪 -->
+          <div id="vid-pane-remix" class="hidden">
+            <div class="grid-2">
+              <div class="card">
+                <div class="card-header">
+                  <div class="card-title">门店实拍素材库（点击勾选参与混剪）</div>
+                </div>
+                <div class="flex-row">
+                  <input type="file" id="asset-file" style="flex:2;" />
+                  <input type="text" id="asset-tags" value="包厢实拍" placeholder="标签" style="flex:1;" />
+                  <button class="btn btn-secondary" onclick="uploadAsset()">上传素材</button>
+                </div>
+                <div class="asset-grid" id="asset-list"></div>
+              </div>
+              <div class="card">
+                <div class="card-header"><div class="card-title">FFmpeg + Edge-TTS 自动竖屏混剪</div></div>
+                <div class="form-group"><label>成品视频标题</label><input id="remix-title" placeholder="例如：春熙路周末聚会必冲KTV混剪" /></div>
+                <div class="form-group"><label>口播配音文案（自动 AI 配音合成）</label><textarea id="remix-script" style="min-height:130px;" placeholder="可从①爆款脚本创作自动填入，或手动粘贴口播文案"></textarea></div>
+                <button class="btn btn-primary" onclick="createRemixTask()">开始合成 9:16 抖音成品视频</button>
+              </div>
+            </div>
+          </div>
+
+          <!-- 子页3：可灵 AI 生视频 -->
+          <div id="vid-pane-aigen" class="hidden">
+            <div class="card">
+              <div class="card-header">
+                <div>
+                  <div class="card-title">可灵 (Kling AI) 氛围感片头 / 创意空镜生成</div>
+                  <div class="card-sub">用于生成 3~5 秒高冲击力视觉开头，大幅拉升抖音前 3 秒完播率</div>
+                </div>
+              </div>
+              <div class="form-group"><label>任务标题</label><input id="aigen-title" placeholder="例如：赛博霓虹KTV派对3秒黄金开头" /></div>
+              <div class="form-group"><label>画面提示词 (Prompt)</label><textarea id="aigen-prompt" placeholder="Cyberpunk neon luxury KTV party room, panoramic giant LED screen, laser lights, friends toasting champagne, cinematic 4k"></textarea></div>
+              <button class="btn btn-primary" onclick="createAIGenTask()">提交可灵云端生成</button>
+            </div>
+          </div>
+
+          <!-- 子页4：作品库 -->
+          <div id="vid-pane-gallery" class="hidden">
+            <div id="video-tasks-list"></div>
+          </div>
+        </section>
+
+        <!-- 6. 门店设置配置 -->
+        <section id="tab-settings" class="hidden">
+          <div class="flex-between" style="margin-bottom:16px;">
+            <div>
+              <h3 style="font-size:17px;font-weight:700;">门店知识库、大模型引擎与多员工协作</h3>
+              <p style="font-size:12.5px;color:var(--text-secondary);">修改后全系统 AI 意图识别、防风控话术、私信客服和视频编导立即生效</p>
+            </div>
+            <div class="flex-row">
+              <button class="btn btn-secondary" onclick="testLLM()">测试大模型连通性</button>
+              <button class="btn btn-primary" onclick="saveStoreSettings()">保存全部配置</button>
+            </div>
+          </div>
+
+          <div class="grid-2">
+            <div class="card">
+              <div class="card-header"><div class="card-title">KTV 门店核心知识库</div></div>
+              <div class="form-group"><label>门店名称</label><input id="st-name" /></div>
+              <div class="flex-row">
+                <div class="form-group" style="flex:1;"><label>城市</label><input id="st-city" /></div>
+                <div class="form-group" style="flex:1;"><label>核心商圈</label><input id="st-district" /></div>
+              </div>
+              <div class="form-group"><label>详细地址</label><input id="st-address" /></div>
+              <div class="flex-row">
+                <div class="form-group" style="flex:1;"><label>订房专线</label><input id="st-phone" /></div>
+                <div class="form-group" style="flex:1;"><label>营业时间</label><input id="st-hours" /></div>
+              </div>
+              <div class="form-group"><label>门店核心卖点</label><textarea id="st-highlights"></textarea></div>
+              <div class="form-group"><label>抖音评论区防风控过滤词（逗号分隔）</label><input id="st-forbidden" /></div>
+
+              <div class="card-header" style="margin-top:16px;margin-bottom:10px;">
+                <div class="card-title" style="font-size:13.5px;">可视化包厢套餐配置（无需手写 JSON）</div>
+                <button class="btn btn-secondary btn-sm" onclick="addPackageRow()">+ 添加套餐</button>
+              </div>
+              <div id="packages-editor"></div>
+            </div>
+
+            <div>
+              <div class="card">
+                <div class="card-header"><div class="card-title">AI 大模型与抖音采集接入配置</div></div>
+                <div class="form-group"><label>大模型 API Key（兼容 DeepSeek / 通义千问 / 豆包 / OpenAI）</label><input id="st-llm-key" type="password" placeholder="留空则使用内置规则引擎兜底" /></div>
+                <div class="flex-row">
+                  <div class="form-group" style="flex:1.4;"><label>Base URL</label><input id="st-llm-url" placeholder="https://api.deepseek.com/v1" /></div>
+                  <div class="form-group" style="flex:1;"><label>模型名</label><input id="st-llm-model" placeholder="deepseek-chat" /></div>
+                </div>
+                <div class="form-group"><label>可灵 (Kling AI) API Key（可选，用于纯 AI 生视频）</label><input id="st-kling-key" type="password" /></div>
+                <div class="form-group"><label>授权采集服务 URL（留空时仅尝试读取公开视频）</label><input id="st-dy-url" placeholder="http://your-collector/api/collect" /></div>
+                <div class="form-group"><label>采集节点 Token（可选）</label><input id="st-dy-token" type="password" /></div>
+              </div>
+
+              <div class="card">
+                <div class="card-header"><div class="card-title">多员工协作账号管理</div></div>
+                <div class="flex-row" style="margin-bottom:12px;">
+                  <input id="new-user-name" placeholder="登录账号" style="flex:1;" />
+                  <input id="new-user-display" placeholder="员工姓名" style="flex:1;" />
+                  <input id="new-user-pass" type="password" placeholder="密码" style="flex:1;" />
+                  <button class="btn btn-secondary btn-sm" onclick="createStaffUser()">+ 添加员工</button>
+                </div>
+                <table>
+                  <thead><tr><th>账号</th><th>姓名</th><th>角色</th><th>状态</th><th>操作</th></tr></thead>
+                  <tbody id="users-tbody"></tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+        </section>
+      </main>
+    </div>
+  </div>
+
+  <div id="toast" class="toast hidden"></div>
+  <script src="/static/app.js?v=3"></script>
+</body>
+</html>

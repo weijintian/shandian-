@@ -1,0 +1,119 @@
+"""Read visible public comments only. No persistent account or browser storage."""
+import re
+from urllib.parse import urlsplit
+
+def video_url(text):
+    match = re.search(r"https://(?:(?:www\.|m\.)?douyin\.com/(?:share/)?(?:video|note)/\d+|v\.douyin\.com/[a-zA-Z0-9_-]+/?)", text.replace(chr(92)+":",":"))
+    return match.group(0) if match else ""
+
+def read_public_comments(target, limit):
+    from playwright.sync_api import sync_playwright
+    url = video_url(target)
+    if not url:
+        raise ValueError("请填写抖音视频链接")
+    hosts = ("douyin.com","douyincdn.com","douyinpic.com","byteimg.com","bytedance.com","bytednsdoc.com","bytegoofy.com","bytedance.net","douyinstatic.com","snssdk.com","pstatp.com","bytegecko.com","bytescm.com","ibytedtos.com")
+    def guard(route):
+        req = route.request
+        parts = urlsplit(req.url)
+        allowed = hosts[:1]+("iesdouyin.com",) if req.is_navigation_request() else hosts
+        if (parts.scheme == "https" and parts.port in (443,None)
+                and any(parts.hostname == h or (parts.hostname or "").endswith("."+h) for h in allowed)
+                and req.resource_type not in ("media","font","image")):
+            return route.continue_()
+        return route.abort()
+    with sync_playwright() as pw:
+        try:
+            browser = pw.chromium.launch(channel="chrome",headless=True)
+        except Exception:
+            raise RuntimeError("未找到可用的 Chrome，请配置授权采集服务或手动导入")
+        try:
+            page=browser.new_page(locale="zh-CN",service_workers="block")
+            page.route("**/*",guard)
+            page.goto(url,wait_until="domcontentloaded",timeout=25000)
+            return visible_rows(page,limit)
+        finally:
+            browser.close()
+
+def visible_rows(page,limit):
+    # Some layouts render the list below the work, others behind a comments tab.
+    rows=page.locator('[data-e2e="comment-item"]:visible')
+    heading=page.get_by_text(re.compile(r"^(全部评论|评论[(（]\d+[)）])$")).first
+    if not rows.count() and heading.is_visible():
+        heading.scroll_into_view_if_needed(timeout=3000)
+        if heading.inner_text().strip().startswith("评论"):
+            try: heading.click(timeout=2500)
+            except Exception: pass
+    elif not rows.count():
+        toggle=page.locator('[data-e2e="feed-comment-icon"]:visible,[data-e2e="video-comment"]:visible,[data-e2e="comment-icon"]:visible').first
+        try: toggle.click(timeout=3000)
+        except Exception: pass
+    items={}
+    title=page.title()[:256]
+    stale=0
+    for i in range(8):
+        before=len(items)
+        for item in parse_rows(rows,title,limit):
+            items[item["author_id"],item["content"]]=item
+            if len(items)>=limit:
+                return list(items.values())
+        stale=stale+1 if len(items)==before else 0
+        if (stale>=2 and items) or page.get_by_text("暂时没有更多评论",exact=True).first.is_visible():
+            break
+        last=rows.last if rows.count() else heading
+        if last.is_visible():
+            try:
+                last.scroll_into_view_if_needed(timeout=1800)
+                last.hover(timeout=1500)
+                page.mouse.wheel(0,520)
+            except Exception:
+                pass
+        page.wait_for_timeout(950)
+    return list(items.values())
+
+
+def parse_rows(rows,title,limit):
+    from backend.comment_time import comment_time
+    items={}
+    batch=rows.evaluate_all(r"""nodes=>{
+      const visible=e=>e&&e.getClientRects().length&&getComputedStyle(e).visibility!=='hidden';
+      const stamp=/^(刚刚|\d{1,4}(秒|分钟|小时|天|周|个月|月|年)前|[今昨]天\s*\d{1,2}:\d{2}|(?:\d{4}[-年])?\d{1,2}[-月]\d{1,2}日?(?:\s+\d{1,2}:\d{2})?)(?:\s*[·•].*)?$/;
+      const links=[...document.querySelectorAll('a[href*="/user/"]')].filter(a=>visible(a)&&a.innerText.trim()&&/^(www\.)?douyin\.com$/.test(a.hostname));
+      const out=[];
+      for(const a of links){
+        const name=a.innerText.trim(),path=a.pathname;
+        let box=a.parentElement;
+        for(let depth=0;box&&depth<10&&box!==document.body;depth++,box=box.parentElement){
+          const lines=box.innerText.split(/\n/).map(s=>s.trim()).filter(Boolean);
+          if(lines.length>180)break;
+          const start=lines.findIndex(x=>x===name||x.startsWith(name+' '));
+          if(start<0)continue;
+          const idx=lines.findIndex((s,i)=>i>start&&stamp.test(s));
+          if(idx<0)continue;
+          if(!box.closest('[data-e2e="comment-item"]')&&!lines.slice(idx+1).some(s=>s==='回复'))continue;
+          if([...box.querySelectorAll('a[href*="/user/"]')].some(b=>b!==a&&visible(b)&&b.innerText.trim()&&b.compareDocumentPosition(a)&4))break;
+          const body=lines.slice(start+1,idx).filter(s=>!['作者','...','…','置顶','互关','朋友','粉丝','关注','已关注'].includes(s)).join('\n');
+          if(body)out.push([name,path,body,lines[idx]]);
+          break;
+        }
+      }
+      for(const row of nodes){
+        const a=[...row.querySelectorAll('a[href*="/user/"]')].find(x=>visible(x)&&x.innerText.trim());
+        const body=row.querySelector('[data-e2e="comment-level-1"],[data-e2e="comment-content"],[data-e2e="comment-text"]');
+        if(!a||!visible(body)||body.contains(a))continue;
+        const label=row.innerText.split('\n').find(s=>stamp.test(s.trim()))||"";
+        if(!out.some(x=>x[1]===a.pathname&&x[3]===label))out.push([a.innerText.trim(),a.pathname,body.innerText.trim(),label]);
+      }
+      return out;
+    }""")
+    for name,path,body,stamp in batch:
+        match=re.fullmatch(r"/user/([\w-]{1,128})/?",path)
+        if not (match and name and body):
+            continue
+        uid=match.group(1)
+        label=re.split('[·•]',stamp)[0].strip()
+        published=comment_time(label)
+        items[uid,body]=dict(author_name=name[:128],author_id=uid,content=body[:4096],source_video_title=title,
+            time_label=label,commented_at=published.isoformat()+"Z" if published else "")
+        if len(items)>=limit:
+            break
+    return list(items.values())
