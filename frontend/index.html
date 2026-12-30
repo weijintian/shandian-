@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>声浪获客 AI · KTV 社媒全链路获客与视频矩阵系统</title>
-  <link rel="stylesheet" href="/static/styles.css?v=3" />
+  <link rel="stylesheet" href="/static/styles.css?v=4" />
   <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.7/dist/chart.umd.min.js"></script>
 </head>
 <body>
@@ -91,7 +91,7 @@
           <span class="status-pill" id="topbar-llm-pill"><span class="status-dot"></span> AI 引擎就绪</span>
         </div>
         <div class="flex-row">
-          <button class="btn btn-secondary btn-sm" onclick="switchTab('video')">创作视频</button>
+          <button class="btn btn-secondary btn-sm" id="sales-badge" onclick="openSales()">提醒</button>
           <button class="btn btn-primary btn-sm" onclick="openSearchPanel()">＋ 搜索获客</button>
         </div>
       </header>
@@ -166,9 +166,9 @@
                 <input id="edge-link" aria-label="关键词或作品链接" value="KTV" placeholder="例如 天津 KTV" maxlength="2048">
                 <select id="auto-mode" aria-label="采集方式" style="width:160px"><option value="browser">内置 Chrome</option><option value="api">授权采集 API</option></select>
               </div>
-              <label class="rule-title" for="comment-terms">评论关键词 <small>只匹配评论正文，任意一个即可。用逗号分隔，留空不限。</small></label>
+              <label class="rule-title" for="comment-terms">评论关键词 <small>匹配任一评论词，价格、订房、地址兼容常用问法。用逗号分隔，留空不限。</small></label>
               <div class="flex-row">
-                <input id="comment-terms" style="flex:1;min-width:210px" maxlength="300" value="多少钱，价格，怎么订，订房，预订，预约，有包厢，低消，地址，在哪，怎么联系，团购" placeholder="例：多少钱，怎么订，在哪">
+                <input id="comment-terms" style="flex:1;min-width:210px" maxlength="300" value="多少钱，价格，怎么订，订房，预订，预约，有房，有包厢，有包间，有没有包，空房，怎么收费，价位，多少米，位置，怎么走，低消，地址，在哪，怎么联系，团购" placeholder="例：多少钱，怎么订，在哪">
                 <button class="btn btn-primary" id="auto-start" onclick="startAuto()">开启自动采集</button>
               </div><div class="flex-row" style="margin-top:14px">
                 <button class="btn btn-secondary" onclick="edgeAction('view')">打开内置浏览器</button>
@@ -296,7 +296,7 @@
                   <option value="all">全部意向等级</option><option value="high">高意向 A + B</option><option value="A">A级 · 强意向</option><option value="B">B级 · 中意向</option><option value="C">C级 · 泛意向</option>
                 </select>
                 <select id="filter-status" style="width:135px;" onchange="loadLeads()">
-                  <option value="all">全部跟进阶段</option><option value="reached">已触达及后续</option><option value="retained">已留资及到店</option><option value="pending">待处理</option><option value="contacted">已触达</option><option value="wechat_added">已加微/留资</option><option value="visited">已到店核销</option><option value="invalid">无效过滤</option>
+                  <option value="all">全部跟进阶段</option><option value="reached">已触达及后续</option><option value="retained">已留资及到店</option><option value="pending">待处理</option><option value="contacted">已私信</option><option value="replied">已回复</option><option value="booked">已预约</option><option value="won">已成交</option><option value="wechat_added">已加微/留资</option><option value="visited">已到店核销</option><option value="invalid">无效过滤</option>
                 </select>
                 <input id="filter-q" style="flex:1;min-width:180px;max-width:300px;" placeholder="搜昵称、评论关键词、场景..." onkeyup="if(event.key==='Enter') loadLeads()" />
                 <button class="btn btn-secondary btn-sm" onclick="loadLeads()">筛选</button><button class="btn btn-secondary btn-sm" onclick="clearLeadFilters();loadLeads()">重置</button>
@@ -521,6 +521,9 @@
   </div>
 
   <div id="toast" class="toast hidden"></div>
-  <script src="/static/app.js?v=3"></script>
-</body>
+  
+<dialog id="sales-dialog"><div class="flex-between"><strong>销售提醒</strong><button class="btn btn-secondary btn-sm" onclick="salesBox.close()">关闭</button></div>
+<p id="notice-help">最近 7 天的高意向咨询和采集异常，最多显示 50 条。</p>
+<div class="flex-row"><button class="btn btn-primary btn-sm" id="enable-sales" onclick="enableSales()">开启桌面提醒</button><button class="btn btn-secondary btn-sm" onclick="markSales()">全部已读</button></div>
+<div id="sales-feed"></div></dialog><script src="/static/app.js?v=4"></script></body>
 </html>

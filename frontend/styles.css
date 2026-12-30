@@ -747,3 +747,15 @@ body{font-family:"Segoe UI","Microsoft YaHei UI",sans-serif}
 
 #watch-summary{margin:12px 0;padding:12px 16px;border-radius:10px;background:#eff6ff;color:#174ba4;font-size:14px;line-height:1.7}
 #watch-summary.attention{background:#fff7e6;color:#894209;border:1px solid #ffdf9c}
+
+#sales-dialog{width:min(460px,94vw);max-height:80vh;overflow:auto;background:white;border:none;border-radius:18px;color:#17365e;padding:22px;box-shadow:0 16px 70px #12396633}
+#sales-dialog::backdrop{background:#10295555}
+#notice-help,#sales-feed,#journey{font-size:13px;line-height:1.65;margin:14px 0;color:#476384}
+#sales-badge.new-sales{background:#1558d4;color:white}
+.notice-row{display:grid;grid-template-columns:1fr auto;gap:5px;width:100%;text-align:left;background:white;color:#21446c;border:0;border-bottom:1px solid #e4edf7;padding:12px;cursor:pointer;overflow-wrap:anywhere}
+.notice-row.fresh,#journey{background:#f1f7ff;border-radius:10px;padding:12px}
+.notice-row:hover{background:#e0edff}
+.notice-row span{grid-column:1/-1}.notice-row time{font-size:12px;color:#527099}
+#journey summary{cursor:pointer;font-weight:600;color:#1a55ad}
+#journey p{margin:6px 0;overflow-wrap:anywhere}
+.pipeline-stepper{flex-wrap:wrap}

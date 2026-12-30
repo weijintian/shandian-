@@ -87,7 +87,7 @@ const TAB_TITLES = {
 
 const STATUS_LABELS = {
   pending: "待处理",
-  contacted: "已触达",
+  contacted: "已私信", replied:"已回复", booked:"已预约", won:"已成交",
   wechat_added: "已加微/留资",
   visited: "已到店核销",
   invalid: "无效过滤",
@@ -135,6 +135,7 @@ async function handleLogin() {
 }
 
 function handleLogout() {
+  salesBox.close();salesFeed=[];lastShown=0;document.getElementById('sales-feed').replaceChildren();
   currentBatch=null;document.getElementById("raw-box").hidden=true;document.getElementById("raw-list").replaceChildren();
   hideScreen();
   resetEdge();
@@ -149,6 +150,7 @@ function handleLogout() {
 async function enterApp() {
   try {
     currentUser = await api("/api/auth/me");
+    drawSales();checkSales();
     document.getElementById("login-view").classList.add("hidden");
     document.getElementById("app-view").classList.remove("hidden");
     document.getElementById("current-user-label").textContent = currentUser.display_name;
@@ -177,7 +179,7 @@ function switchTab(tab, focusLeadId = null) {
   }
   if (tab === "leads") {
     if (focusLeadId) { clearLeadFilters(); activeLeadId = focusLeadId; }
-    loadLeads();
+    loadLeads(focusLeadId);
   }
   if (tab === "dm") loadDMHistory();
   if (tab === "video") loadVideoStudio();
@@ -529,7 +531,7 @@ async function batchImportLeads() {
 }
 
 /* ================= 3. Split-Pane CRM ================= */
-async function loadLeads() {
+async function loadLeads(focus=null) {
   const params = new URLSearchParams({
     platform: document.getElementById("filter-platform").value,
     intent_level: document.getElementById("filter-intent").value,
@@ -540,6 +542,7 @@ async function loadLeads() {
   if(recent!=="0")params.set("recent",recent);
   if(searchFilter)params.set("search_task",searchFilter);
   if(videoFilter)params.set("video",videoFilter);
+  if(Number.isInteger(focus)&&focus>0)params.set("focus",focus);
   if(previousFilters!==params.toString())leadOffset=0;
   previousFilters=params.toString();
   const request=++leadRequest;
@@ -548,7 +551,7 @@ async function loadLeads() {
   if(request!==leadRequest)return;
   cachedLeads=data;
   document.getElementById("scope-label").textContent=searchFilter?"关键词 · "+(radarTasks.find(x=>x.id===searchFilter)?.target_value||"") : videoFilter?"当前视频 · "+videoFilter:"";
-  document.getElementById("lead-pages").innerHTML=leadOffset||data.length===200?`<button class="btn btn-sm btn-secondary" ${leadOffset?"":"disabled"} onclick="leadOffset-=200;loadLeads()">上一页</button>第 ${leadOffset/200+1} 页<button class="btn btn-sm btn-secondary" ${data.length===200?"":"disabled"} onclick="leadOffset+=200;loadLeads()">下一页</button>`:"";
+  document.getElementById("lead-pages").innerHTML=params.has("focus")?'<button class="btn btn-secondary btn-sm" onclick="loadLeads()">全部客户</button>':leadOffset||data.length===200?`<button class="btn btn-sm btn-secondary" ${leadOffset?"":"disabled"} onclick="leadOffset-=200;loadLeads()">上一页</button>第 ${leadOffset/200+1} 页<button class="btn btn-sm btn-secondary" ${data.length===200?"":"disabled"} onclick="leadOffset+=200;loadLeads()">下一页</button>`:"";
   document.getElementById("crm-list-count").textContent = `客户线索 · ${cachedLeads.length} 条　${recent==="0"?"按意向分排序":"按评论时间倒序"}`;
 
   const listEl = document.getElementById("crm-list-items");
@@ -597,7 +600,8 @@ function renderLeadDetail() {
   const panel = document.getElementById("crm-detail-panel");
   if (!l) return;
 
-  const steps = ["pending", "contacted", "wechat_added", "visited", "invalid"];
+  queueMicrotask(()=>{const el=panel.querySelector('#journey');if(el&&activeLeadId===l.id)loadJourney(l.id,el)});
+  const steps = ["pending","contacted","replied","booked","won","invalid"];
   panel.innerHTML = `
     <div class="flex-between" style="padding-bottom:14px;border-bottom:1px solid var(--border-subtle);">
       <div>
@@ -618,13 +622,17 @@ function renderLeadDetail() {
     <div class="pipeline-stepper">
       ${steps
         .map(
-          (st) => `<div class="step-chip ${l.status === st ? "active" : ""}" onclick="updateLeadStatus(${l.id}, '${st}')">${STATUS_LABELS[st]}</div>`
+          (st) => `<button type="button" class="step-chip ${l.status === st ? "active" : ""}" onclick="updateLeadStatus(${l.id}, '${st}')">${STATUS_LABELS[st]}</button>`
         )
         .join("")}
     </div>
 
     <div style="font-size:12px;color:var(--text-muted);margin-bottom:4px;">客户原评论 / 咨询内容</div>
     ${l.matched_terms?.length?'<p class="rule-title">命中评论词 · '+escapeHtml(l.matched_terms.join("、"))+'</p>':""}
+    <details class="extra-stage"><summary>其他阶段</summary><div class="flex-row">
+    <button class="btn btn-sm btn-secondary" onclick="updateLeadStatus(${l.id},'wechat_added')">已加微/留资</button>
+    <button class="btn btn-sm btn-secondary" onclick="updateLeadStatus(${l.id},'visited')">已到店核销</button></div></details>
+    <details id="journey"><summary>跟进记录</summary></details>
     <div class="quote-box" style="font-size:14.5px;">${escapeHtml(l.content)}</div>
 
     <div style="background:rgba(36,104,230,0.1);border:1px solid rgba(36,104,230,0.25);border-radius:10px;padding:11px 14px;margin-bottom:16px;font-size:12.5px;">
@@ -669,20 +677,20 @@ function renderLeadDetail() {
 async function claimLead(id) {
   await api(`/api/leads/${id}/claim`, { method: "POST" });
   showToast("认领成功，其他员工将看到你正在跟进");
-  loadLeads();
+  await loadLeads(new URLSearchParams(previousFilters).has("focus")?id:null);
 }
 
 async function updateLeadStatus(id, status) {
   await api(`/api/leads/${id}`, { method: "PATCH", body: JSON.stringify({ status }) });
   showToast(`已切换状态为【${STATUS_LABELS[status]}】`);
-  loadLeads();
+  await loadLeads(new URLSearchParams(previousFilters).has("focus")?id:null);
 }
 
 async function saveLeadNote(id) {
   const note = document.getElementById("detail-note-input").value;
   await api(`/api/leads/${id}`, { method: "PATCH", body: JSON.stringify({ follow_up_notes: note }) });
   showToast("跟进备注已保存");
-  loadLeads();
+  await loadLeads(new URLSearchParams(previousFilters).has("focus")?id:null);
 }
 
 async function regenReplies(id) {
@@ -1021,9 +1029,7 @@ function escapeHtml(str) {
     .replace(/"/g, "&quot;");
 }
 
-if (token) {
-  enterApp();
-}
+
 
 function togglePassword(){
   const field=document.getElementById('login-password'), button=document.getElementById('reveal');
@@ -1146,7 +1152,7 @@ function renderAuto(tasks){
   summary.textContent='已开启 '+active+' 项 · 待验证 '+waiting+' 项 · 手动暂停 '+(rows.length-active-waiting)+' 项';
   if(waiting)summary.textContent+='。请在内置浏览器完成验证，然后恢复对应任务。';
   const el=document.getElementById('auto-list');
-  el.innerHTML=rows.sort((a,b)=>Number(needsVerification(b))-Number(needsVerification(a))).map(t=>`<div class="auto-row">
+  el.innerHTML=rows.sort((a,b)=>Number(needsVerification(b))-Number(needsVerification(a))).map(t=>`<div class="auto-row" id="watch-${t.id}">
     <div><span class="badge badge-platform">${t.mode==='browser'?'Google Chrome':'授权 API'}</span>
     <strong>${t.task_type==="keyword"?"关键词 · ":"作品 · "}${escapeHtml(t.target_value)}</strong>
     <p>评论筛选 · ${escapeHtml(t.terms||"不限关键词")}</p>
@@ -1329,3 +1335,81 @@ async function loadHistory(){
     el.innerHTML=items.map(r=>'<div class="history-row"><time>'+new Date(r.ended).toLocaleString('zh-CN')+'</time><b>'+escapeHtml(radarTasks.find(t=>t.id===r.task_id)?.target_value||String(r.task_id))+'</b><span>'+escapeHtml(r.message)+'</span></div>').join('')||'暂时没有记录，首次扫描后自动更新。';
   }catch(e){el.textContent=e.message}
 }
+
+let salesFeed=[],lastShown=0,salesBusy=false;
+const salesBox=document.getElementById('sales-dialog');
+function readSalesIds(){
+  try{return new Set(JSON.parse(localStorage.getItem(salesKey()+'-items')||'[]'))}catch{return new Set()}
+}
+const salesKey=()=> 'sales-read-'+currentUser.id;
+function drawSales(){
+  const seen=Number(localStorage.getItem(salesKey())||0);
+  const read=readSalesIds();
+  const count=salesFeed.filter(a=>a.id>seen&&!read.has(a.id)).length;
+  document.getElementById('sales-badge').textContent=count?'提醒 '+count:'提醒';
+  document.getElementById('sales-badge').classList.toggle('new-sales',count>0);
+  document.getElementById('sales-feed').innerHTML=salesFeed.map(a=>`<button class="notice-row ${a.id>seen&&!read.has(a.id)?'fresh':''}" onclick="visitAlert(${a.id})"><strong>${escapeHtml(a.title)}</strong><time>${salesTime(a.time)}</time><span>${escapeHtml(a.detail)}</span></button>`).join('')||'<p>最近 7 天暂无提醒</p>';
+}
+const salesTime=t=>new Date(t).toLocaleString('zh-CN',{month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit'});
+async function checkSales(){
+  if(!token||!currentUser||salesBusy)return;
+  salesBusy=true;
+  const owner=token;
+  try{
+    const feed=await api('/api/sales/alerts');
+    if(owner!==token)return;
+    const newest=feed[0]?.id||0;
+    const read=readSalesIds();
+    const fresh=feed.filter(a=>!read.has(a.id)&&a.id>Math.max(lastShown,Number(localStorage.getItem(salesKey())||0)));
+    if(newest!==(salesFeed[0]?.id||0)||salesFeed.length!==feed.length||document.getElementById("sales-badge").textContent==="提醒重连中"){
+      salesFeed=feed;drawSales();
+    }
+    if(fresh.length){
+      const text=fresh.length>1?'有 '+fresh.length+' 条新提醒':fresh[0].kind==='lead'?'收到高意向咨询':'采集任务需要处理';
+      showToast(text+'，点击顶部提醒查看');
+      if(document.hidden&&window.Notification?.permission==='granted'){
+        try{const n=new Notification(text,{body:'打开工作台查看详情',tag:'sales'});n.onclick=()=>{window.focus();openSales()}}catch{}
+      }
+    }
+    lastShown=newest;
+  }catch{if(owner===token)document.getElementById('sales-badge').textContent='提醒重连中'}
+  finally{salesBusy=false}
+}
+function openSales(){
+  drawSales();salesBox.showModal();checkSales();
+  document.getElementById('enable-sales').hidden=!window.Notification||Notification.permission==='granted';
+}
+function markSales(){
+  if(salesFeed.length)localStorage.setItem(salesKey(),String(salesFeed[0].id));
+  drawSales();
+}
+function visitAlert(id){
+  const a=salesFeed.find(x=>x.id===id);
+  if(!a)return;
+  const read=readSalesIds();read.add(id);
+  localStorage.setItem(salesKey()+'-items',JSON.stringify([...read].slice(-50)));
+  drawSales();salesBox.close();
+  if(a.kind==='lead')switchTab('leads',a.ref);
+  else{
+    openSearchPanel();
+    const log=document.getElementById('run-log');log.open=true;loadHistory();
+    loadRadarTasks().then(()=>document.getElementById('watch-'+a.ref)?.scrollIntoView({block:'center'}));
+  }
+}
+async function enableSales(){
+  const ok=await Notification.requestPermission()==='granted';
+  document.getElementById('enable-sales').hidden=ok;
+  document.getElementById('notice-help').textContent=ok?'桌面提醒已开启，请保持工作台登录':'请在浏览器设置中允许通知，站内提醒仍然有效';
+}
+async function loadJourney(id,el){
+  try{
+    const data=await api('/api/sales/customer/'+id);
+    el.innerHTML=`<summary>跟进记录 · ${data.changes.length} 次　客户咨询 · ${data.count} 条</summary>`+
+    data.changes.map(c=>`<p>${salesTime(c.time)}　${escapeHtml(c.actor)} · ${escapeHtml(STATUS_LABELS[c.stage]||c.stage)}</p>`).join('')+
+    '<b>最近咨询 · 按入库时间</b>'+data.comments.map(c=>`<p>${salesTime(c.time)}　${escapeHtml(c.content)} ${safeVideo(c.url)?'<a target="_blank" rel="noopener noreferrer" href="'+escapeHtml(c.url)+'">查看作品</a>':''}</p>`).join('');
+  }catch{el.textContent='记录暂时无法加载'}
+}
+setInterval(checkSales,5000);
+window.addEventListener('focus',checkSales);
+
+if(token)enterApp();

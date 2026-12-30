@@ -41,7 +41,94 @@ class ScanLog(Base):
     message=Column(String(256))
 
 
+from sqlalchemy import event, case, select, or_
+
+STAGES={"pending","contacted","replied","booked","won","wechat_added","visited","invalid"}
+GUESTS=("", "dy_guest","guest","unknown","0","anonymous","null","None")
+
+class Alert(Base):
+    __tablename__="sales_alerts"
+    __table_args__={"sqlite_autoincrement":True}
+    id=Column(Integer,primary_key=True)
+    kind=Column(String(16))
+    ref=Column(Integer,index=True)
+    created=Column(DateTime,default=datetime.utcnow,index=True)
+
+class StageChange(Base):
+    __tablename__="lead_changes"
+    id=Column(Integer,primary_key=True)
+    lead_id=Column(Integer,index=True)
+    actor=Column(String(128))
+    stage=Column(String(32))
+    created=Column(DateTime,default=datetime.utcnow)
+
+def related(db,lead):
+    q=db.query(Lead)
+    if not lead.author_id or lead.author_id in GUESTS:
+        return q.filter(Lead.id==lead.id)
+    return q.filter_by(platform=lead.platform,author_id=lead.author_id)
+
+def one_per_customer(query):
+    anon=case((or_(Lead.author_id.is_(None),Lead.author_id.in_(GUESTS)),Lead.id),else_=0)
+    rank=func.row_number().over(partition_by=(Lead.platform,Lead.author_id,anon),
+        order_by=(Lead.intent_score.desc(),Lead.id.desc())).label("pos")
+    rows=query.order_by(None).with_entities(Lead.id,rank).subquery()
+    return query.filter(Lead.id.in_(select(rows.c.id).where(rows.c.pos==1)))
+
+@event.listens_for(Lead,"before_insert")
+def inherit_status(mapper,connection,lead):
+    if lead.platform is None:lead.platform="douyin"
+    if not lead.author_id or lead.author_id in GUESTS: return
+    old=connection.execute(select(Lead.status,Lead.assigned_to_id,Lead.follow_up_notes).where(
+        Lead.platform==lead.platform,Lead.author_id==lead.author_id).order_by(
+        (Lead.status!="pending").desc(),Lead.updated_at.desc()).limit(1)).first()
+    if old:
+        lead.status,lead.assigned_to_id,lead.follow_up_notes=old
+
+@event.listens_for(Lead,"after_insert")
+def notify_sales(mapper,connection,lead):
+    if lead.intent_level!="A" or lead.status=="invalid": return
+    if lead.author_id and lead.author_id not in GUESTS:
+        recent=connection.execute(select(Alert.id).join(Lead,Lead.id==Alert.ref).where(
+            Alert.kind=="lead",Lead.platform==lead.platform,Lead.author_id==lead.author_id,
+            Alert.created>=datetime.utcnow()-timedelta(minutes=15)).limit(1)).first()
+        if recent:return
+    connection.execute(Alert.__table__.insert().values(kind="lead",ref=lead.id))
+
+@router.get("/sales/alerts")
+def sales_alerts(user:User=Depends(get_current_user),db:Session=Depends(get_db)):
+    rows=db.query(Alert).filter(Alert.created>=datetime.utcnow()-timedelta(days=7)).order_by(Alert.id.desc()).limit(50).all()
+    leads={l.id:l for l in db.query(Lead).filter(Lead.id.in_([a.ref for a in rows if a.kind=="lead"]))}
+    tasks={t.id:t.target_value for t in db.query(MonitorTask).filter(MonitorTask.id.in_([a.ref for a in rows if a.kind!="lead"]))}
+    result=[]
+    for a in rows:
+        if a.kind=="lead":
+            l=leads.get(a.ref)
+            if not l or l.status=="invalid":continue
+            title="高意向 · "+l.author_name
+            detail=l.content[:100]
+        else:
+            if a.ref not in tasks:continue
+            title="需要验证" if a.kind=="hold" else "采集失败"
+            detail=str(tasks[a.ref])[:64]+" · "+("请完成登录或验证并恢复任务" if a.kind=="hold" else "请检查运行记录")
+        result.append(dict(id=a.id,kind=a.kind,ref=a.ref,title=title,detail=detail,time=a.created.isoformat()+"Z"))
+    return result
+
+@router.get("/sales/customer/{lead_id}")
+def customer(lead_id:int,user:User=Depends(get_current_user),db:Session=Depends(get_db)):
+    lead=db.get(Lead,lead_id)
+    if not lead:raise HTTPException(404,"客户不存在")
+    group=related(db,lead)
+    history=db.query(StageChange).filter(StageChange.lead_id.in_(group.with_entities(Lead.id).statement)).order_by(StageChange.id.desc()).limit(20)
+    return dict(count=group.count(),changes=[dict(stage=x.stage,actor=x.actor,time=x.created.isoformat()+"Z") for x in history],
+        comments=[dict(content=l.content[:500],url=l.source_video_url,time=l.created_at.isoformat()+"Z") for l in group.order_by(Lead.id.desc()).limit(20)])
+
+
 def record_scan(db,tid,outcome,message):
+    if outcome in ("hold","error"):
+        last=db.query(ScanLog).filter_by(task_id=tid).order_by(ScanLog.id.desc()).first()
+        if not last or last.outcome!=outcome or not db.query(Alert.id).filter(Alert.kind==outcome,Alert.ref==tid,Alert.created>=datetime.utcnow()-timedelta(minutes=30)).first():
+            db.add(Alert(kind=outcome,ref=tid))
     db.add(ScanLog(task_id=tid,ended=datetime.utcnow(),outcome=outcome,message=message[:255]))
 
 
@@ -112,6 +199,14 @@ def match_terms(content,terms):
     import unicodedata,re
     def norm(text):
         return "".join(unicodedata.normalize("NFKC",text).casefold().split())
+    text=norm(content)
+    for word,variants in {
+        "订房":("有房","有包厢","有包间","有没有包","还有包","空房","预订","订包","能订"),
+        "价格":("多少米","多钱","价位","怎么收费","咋收费","什么价","报价","低消"),
+        "地址":("怎么走","在哪里","在哪儿","位置","定位"),
+    }.items():
+        if word in re.split(r"[,，、;；\n]+",terms) and any(v in text for v in variants):
+            terms+=","+",".join(variants)
     return list(dict.fromkeys(word.strip() for word in re.split(r"[,，、;；\n]+",terms)
                               if word.strip() and norm(word) in norm(content)))
 
@@ -183,13 +278,14 @@ def dashboard_stats(
     store = get_or_create_store(db)
     llm_cfg = resolve_llm_config(store)
 
-    total_leads = db.query(func.count(Lead.id)).scalar() or 0
-    a_leads = db.query(func.count(Lead.id)).filter(Lead.intent_level == "A").scalar() or 0
-    b_leads = db.query(func.count(Lead.id)).filter(Lead.intent_level == "B").scalar() or 0
-    c_leads = db.query(func.count(Lead.id)).filter(Lead.intent_level == "C").scalar() or 0
-    contacted = db.query(func.count(Lead.id)).filter(Lead.status.in_(["contacted", "wechat_added", "visited"])).scalar() or 0
-    wechat_added = db.query(func.count(Lead.id)).filter(Lead.status.in_(["wechat_added", "visited"])).scalar() or 0
-    visited = db.query(func.count(Lead.id)).filter(Lead.status == "visited").scalar() or 0
+    customers=one_per_customer(db.query(Lead)).with_entities(Lead.id).statement
+    total_leads = db.query(func.count(Lead.id)).filter(Lead.id.in_(customers)).scalar() or 0
+    a_leads = db.query(func.count(Lead.id)).filter(Lead.id.in_(customers)).filter(Lead.intent_level == "A").scalar() or 0
+    b_leads = db.query(func.count(Lead.id)).filter(Lead.id.in_(customers)).filter(Lead.intent_level == "B").scalar() or 0
+    c_leads = db.query(func.count(Lead.id)).filter(Lead.id.in_(customers)).filter(Lead.intent_level == "C").scalar() or 0
+    contacted = db.query(func.count(Lead.id)).filter(Lead.id.in_(customers)).filter(Lead.status.in_(["contacted","wechat_added","visited","replied","booked","won"])).scalar() or 0
+    wechat_added = db.query(func.count(Lead.id)).filter(Lead.id.in_(customers)).filter(Lead.status.in_(["wechat_added", "visited"])).scalar() or 0
+    visited = db.query(func.count(Lead.id)).filter(Lead.id.in_(customers)).filter(Lead.status == "visited").scalar() or 0
     total_videos = db.query(func.count(VideoTask.id)).scalar() or 0
     active_tasks = db.query(func.count(VideoWatch.task_id)).filter(VideoWatch.next_run!=datetime.max).scalar() or 0
     dm_count = db.query(func.count(DMMessage.id)).filter(DMMessage.direction == "inbound").scalar() or 0
@@ -197,7 +293,7 @@ def dashboard_stats(
 
     # 场景标签分布统计
     scene_counts = {"生日派对": 0, "公司团建": 0, "朋友聚会": 0, "问价团购": 0, "急需订房": 0, "求推荐咨询": 0}
-    all_tags = db.query(Lead.scene_tags).all()
+    all_tags = db.query(Lead.scene_tags).filter(Lead.id.in_(customers)).all()
     for (tag_str,) in all_tags:
         if not tag_str:
             continue
@@ -210,7 +306,7 @@ def dashboard_stats(
     trend_labels = []
     trend_total = []
     trend_high = []
-    all_leads_dates = db.query(Lead.created_at, Lead.intent_level).all()
+    all_leads_dates = db.query(Lead.created_at, Lead.intent_level).filter(Lead.id.in_(customers)).all()
     for offset in range(6, -1, -1):
         day = today - timedelta(days=offset)
         trend_labels.append(day.strftime("%m-%d"))
@@ -269,9 +365,9 @@ def dashboard_stats(
         },
         "recent_hot_leads": recent_hot_leads,
         "platforms": [
-            {"name": "抖音", "key": "douyin", "status": "外部采集" if store.douyin_collector_url or settings.DOUYIN_COLLECTOR_URL else "公开视频", "leads": db.query(func.count(Lead.id)).filter(Lead.platform == "douyin").scalar() or 0},
-            {"name": "小红书", "key": "xiaohongshu", "status": "未接入", "leads": db.query(func.count(Lead.id)).filter(Lead.platform == "xiaohongshu").scalar() or 0},
-            {"name": "快手", "key": "kuaishou", "status": "未接入", "leads": db.query(func.count(Lead.id)).filter(Lead.platform == "kuaishou").scalar() or 0},
+            {"name": "抖音", "key": "douyin", "status": "外部采集" if store.douyin_collector_url or settings.DOUYIN_COLLECTOR_URL else "公开视频", "leads": db.query(func.count(Lead.id)).filter(Lead.id.in_(customers)).filter(Lead.platform == "douyin").scalar() or 0},
+            {"name": "小红书", "key": "xiaohongshu", "status": "未接入", "leads": db.query(func.count(Lead.id)).filter(Lead.id.in_(customers)).filter(Lead.platform == "xiaohongshu").scalar() or 0},
+            {"name": "快手", "key": "kuaishou", "status": "未接入", "leads": db.query(func.count(Lead.id)).filter(Lead.id.in_(customers)).filter(Lead.platform == "kuaishou").scalar() or 0},
         ],
     }
 
@@ -432,7 +528,7 @@ async def scan_video(task_id,limit,db):
     except HTTPException:
         raise
     except Exception:
-        raise HTTPException(502,"采集失败，请检查视频链接、Edge 或采集服务，亦可手动导入")
+        raise HTTPException(502,"采集失败，请检查视频链接、内置浏览器或采集服务，亦可手动导入")
     if task.task_type=="keyword":
         from backend.routers.collector import work_url
         for item in raw_items:
@@ -559,6 +655,7 @@ def list_leads(
     q: Optional[str] = None,
     video: Optional[str] = None,
     search_task: Optional[int] = None,
+    focus:int=0,
     recent:int=0,
     offset: int = Query(0,ge=0),
     _: User = Depends(get_current_user),
@@ -576,7 +673,7 @@ def list_leads(
     elif intent_level and intent_level != "all":
         query = query.filter(Lead.intent_level == intent_level)
     if status=="reached":
-        query=query.filter(Lead.status.in_(["contacted","wechat_added","visited"]))
+        query=query.filter(Lead.status.in_(["contacted","wechat_added","visited","replied","booked","won"]))
     elif status=="retained":
         query=query.filter(Lead.status.in_(["wechat_added","visited"]))
     elif status and status != "all":
@@ -592,6 +689,7 @@ def list_leads(
         if recent not in (15,60,180,1440):
             raise HTTPException(422,"不支持的时间范围")
         query=query.filter(CommentStamp.published>=datetime.utcnow()-timedelta(minutes=recent)).order_by(CommentStamp.published.desc())
+    query=query.filter(Lead.id==focus) if focus else one_per_customer(query)
     leads=query.add_columns(CommentStamp.published).order_by(Lead.intent_score.desc(),Lead.id.desc()).offset(offset).limit(200).all()
     results = []
     rule=db.get(CommentRule,search_task) if search_task else None
@@ -641,10 +739,15 @@ def update_lead(
     if not lead:
         raise HTTPException(status_code=404, detail="线索不存在")
     data = req.model_dump(exclude_unset=True)
-    for k, v in data.items():
-        setattr(lead, k, v)
-    if lead.assigned_to_id is None and lead.status in ("contacted", "wechat_added", "visited"):
-        lead.assigned_to_id = current_user.id
+    if "status" in data and data["status"] not in STAGES:
+        raise HTTPException(422,"未知跟进阶段")
+    if "selected_reply" in data:
+        lead.selected_reply=data.pop("selected_reply")
+    if "status" in data and data["status"]!=lead.status:
+        db.add(StageChange(lead_id=lead.id,actor=current_user.display_name,stage=data["status"]))
+        if not lead.assigned_to_id and data["status"] not in ("pending","invalid"):
+            data["assigned_to_id"]=current_user.id
+    if data:related(db,lead).update(data,synchronize_session="fetch")
     db.commit()
     return {"ok": True}
 
@@ -658,7 +761,9 @@ def claim_lead(
     lead = db.query(Lead).filter(Lead.id == lead_id).first()
     if not lead:
         raise HTTPException(status_code=404, detail="线索不存在")
-    lead.assigned_to_id = current_user.id
+    if lead.assigned_to_id and lead.assigned_to_id!=current_user.id:
+        raise HTTPException(409,"已有同事跟进")
+    related(db,lead).update({"assigned_to_id":current_user.id},synchronize_session="fetch")
     db.commit()
     return {"ok": True, "assignee_name": current_user.display_name}
 
@@ -832,11 +937,15 @@ def watch(task_id:int,enabled:bool,_:User=Depends(get_current_user),db:Session=D
 async def poll_videos():
     import logging
     with SessionLocal() as db:
+        for paused in db.query(VideoWatch).filter_by(next_run=datetime.max):
+            if not db.query(Alert.id).filter_by(kind="hold",ref=paused.task_id).first():
+                db.add(Alert(kind="hold",ref=paused.task_id))
         db.query(VideoWatch).filter_by(result="扫描中").update(dict(result="服务重启，等待重试",next_run=datetime.utcnow()))
         db.commit()
     while True:
         try:
             with SessionLocal() as db:
+                db.query(Alert).filter(Alert.created<datetime.utcnow()-timedelta(days=7)).delete()
                 db.query(ScanLog).filter(ScanLog.ended<datetime.utcnow()-timedelta(days=7)).delete()
                 db.commit()
                 if db.query(RecentBatch).filter(RecentBatch.captured<datetime.utcnow()-timedelta(hours=24)).delete():

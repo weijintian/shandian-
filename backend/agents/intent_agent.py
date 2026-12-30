@@ -1,11 +1,14 @@
+import re, unicodedata
+import re, unicodedata
+import re, unicodedata
 from typing import Dict, Any, Optional, List
 from backend.models import StoreProfile
 from backend.agents.llm_client import chat_completion, safe_parse_json
 
 HIGH_INTENT_KEYWORDS = [
     "多少钱", "价格", "收费", "怎么订", "预定", "预订", "订房", "有房吗", "还有房",
-    "地址", "在哪", "哪里", "位置", "团购", "链接", "套餐", "怎么买", "今晚", "周末",
-    "下周", "发票", "开发票", "低消", "最低消费",
+    "地址", "在哪", "哪里", "位置", "团购", "链接", "套餐", "怎么买",
+    "发票", "开发票", "低消", "最低消费",
 ]
 MID_INTENT_KEYWORDS = [
     "推荐", "好玩", "音响", "效果", "环境", "包厢", "大包", "中包", "小包",
@@ -23,6 +26,12 @@ async def analyze_lead_intent(
     AI 意图识别 Agent：判断社媒用户评论/私信的 KTV 消费意向。
     优先调用大模型，未配置 API Key 时使用精准规则引擎兜底。
     """
+    direct=direct_intent(content)
+    if direct:return direct
+    direct=direct_intent(content)
+    if direct:return direct
+    direct=direct_intent(content)
+    if direct:return direct
     city = store.city if store else "本地"
     system_prompt = (
         f"你是{city}一家热门派对KTV的资深获客分析专家。"
@@ -58,7 +67,70 @@ async def analyze_lead_intent(
     return _rule_based_intent(content)
 
 
+def direct_intent(content):
+    text=re.sub(r"\s+","",unicodedata.normalize("NFKC",content))
+    if any(k in text for k in SPAM_KEYWORDS) or re.search("代订加我|联系我订|找我订|招聘|招人|无需订房|不订房|不想去|不去了|不要订|别去|避雷|已经订好",text):
+        return dict(intent_level="C",intent_score=8,scene_tags="非消费咨询",extracted_needs="",ai_reason="包含推广、拒绝或已完成预订的表达")
+    rules=[
+        ("询价",r"多少钱|价格|价位|报价|咋收费|怎么收费|低消|最低消费|多少米|人均多少|什么价|费用多少|怎么收费|多钱"),
+        ("订房",r"订房|订包|预[定订约]|可以订|怎么[订定]|能[订定]|想[订定]|留个包"),
+        ("查空房",r"有(?:没有)?(?:空|小|中|大)?(?:包厢|包间|房|包房|空位)|空房|还有包|满了吗"),
+        ("问地址",r"地址|在哪|哪里|位置|怎么走|定位|导航到"),
+    ]
+    hits=[name for name,pattern in rules if re.search(pattern,text)]
+    if not hits:return
+    if re.search("太贵|价格高|价格贵|位置不错|位置好|价格便宜|价格实惠|有房产",text) and not re.search("吗|呢|[?]|多少|怎么|想订",text):return dict(intent_level="C",intent_score=25,scene_tags="评价",extracted_needs="",ai_reason="仅评价价格或位置")
+    extras=re.findall(r"今晚|今夜|今天|现在|明晚|明天|周[末一二三四五六日]|\d{1,2}(?:人|位|点)",text)
+    urgent=any(k in extras for k in ("今晚","今夜","今天","现在"))
+    return dict(intent_level="A",intent_score=min(99,85+5*(len(hits)-1)+10*urgent),
+        scene_tags=",".join(hits+extras[:3]),extracted_needs=" · ".join(extras[:3]+hits),
+        ai_reason="明确咨询"+"、".join(hits)+("，当天需求优先跟进" if urgent else ""))
+
+def direct_intent(content):
+    text=re.sub(r"\s+","",unicodedata.normalize("NFKC",content))
+    if any(k in text for k in SPAM_KEYWORDS) or re.search("代订加我|联系我订|找我订|招聘|招人|无需订房|不订房|不想去|不去了|不要订|别去|避雷|已经订好",text):
+        return dict(intent_level="C",intent_score=8,scene_tags="非消费咨询",extracted_needs="",ai_reason="包含推广、拒绝或已完成预订的表达")
+    rules=[
+        ("询价",r"多少钱|价格|价位|报价|咋收费|怎么收费|低消|最低消费|多少米|人均多少|什么价|费用多少|怎么收费|多钱"),
+        ("订房",r"订房|订包|预[定订约]|可以订|怎么[订定]|能[订定]|想[订定]|留个包"),
+        ("查空房",r"有(?:没有)?(?:空|小|中|大)?(?:包厢|包间|房|包房|空位)|空房|还有包|满了吗"),
+        ("问地址",r"地址|在哪|哪里|位置|怎么走|定位|导航到"),
+    ]
+    hits=[name for name,pattern in rules if re.search(pattern,text)]
+    if not hits:return
+    if re.search("太贵|价格高|价格贵|位置不错|位置好|价格便宜|价格实惠|有房产",text) and not re.search("吗|呢|[?]|多少|怎么|想订",text):return dict(intent_level="C",intent_score=25,scene_tags="评价",extracted_needs="",ai_reason="仅评价价格或位置")
+    extras=re.findall(r"今晚|今夜|今天|现在|明晚|明天|周[末一二三四五六日]|\d{1,2}(?:人|位|点)",text)
+    urgent=any(k in extras for k in ("今晚","今夜","今天","现在"))
+    return dict(intent_level="A",intent_score=min(99,85+5*(len(hits)-1)+10*urgent),
+        scene_tags=",".join(hits+extras[:3]),extracted_needs=" · ".join(extras[:3]+hits),
+        ai_reason="明确咨询"+"、".join(hits)+("，当天需求优先跟进" if urgent else ""))
+
+def direct_intent(content):
+    text=re.sub(r"\s+","",unicodedata.normalize("NFKC",content))
+    if any(k in text for k in SPAM_KEYWORDS) or re.search("代订加我|联系我订|找我订|招聘|招人|无需订房|不订房|不想去|不去了|不要订|别去|避雷|已经订好",text):
+        return dict(intent_level="C",intent_score=8,scene_tags="非消费咨询",extracted_needs="",ai_reason="包含推广、拒绝或已完成预订的表达")
+    rules=[
+        ("询价",r"多少钱|价格|价位|报价|咋收费|怎么收费|低消|最低消费|多少米|人均多少|什么价|费用多少|怎么收费|多钱"),
+        ("订房",r"订房|订包|预[定订约]|可以订|怎么[订定]|能[订定]|想[订定]|留个包"),
+        ("查空房",r"有(?:没有)?(?:空|小|中|大)?(?:包厢|包间|房|包房|空位)|空房|还有包|满了吗"),
+        ("问地址",r"地址|在哪|哪里|位置|怎么走|定位|导航到"),
+    ]
+    hits=[name for name,pattern in rules if re.search(pattern,text)]
+    if not hits:return
+    if re.search("太贵|价格高|价格贵|位置不错|位置好|价格便宜|价格实惠|有房产",text) and not re.search("吗|呢|[?]|多少|怎么|想订",text):return dict(intent_level="C",intent_score=25,scene_tags="评价",extracted_needs="",ai_reason="仅评价价格或位置")
+    extras=re.findall(r"今晚|今夜|今天|现在|明晚|明天|周[末一二三四五六日]|\d{1,2}(?:人|位|点)",text)
+    urgent=any(k in extras for k in ("今晚","今夜","今天","现在"))
+    return dict(intent_level="A",intent_score=min(99,85+5*(len(hits)-1)+10*urgent),
+        scene_tags=",".join(hits+extras[:3]),extracted_needs=" · ".join(extras[:3]+hits),
+        ai_reason="明确咨询"+"、".join(hits)+("，当天需求优先跟进" if urgent else ""))
+
 def _rule_based_intent(content: str) -> Dict[str, Any]:
+    direct=direct_intent(content)
+    if direct:return direct
+    direct=direct_intent(content)
+    if direct:return direct
+    direct=direct_intent(content)
+    if direct:return direct
     text = content.strip()
     if any(k in text for k in SPAM_KEYWORDS):
         return {
