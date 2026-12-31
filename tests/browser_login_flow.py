@@ -66,7 +66,8 @@ export default class RFB extends EventTarget {
         if (this.closed) return;
         this.closed = true;
         this.canvas.remove();
-        this.socket.close();
+        if(this.socket.readyState===WebSocket.OPEN)this.socket.send("end");
+        this.socket.close(1000, "done");
         this.dispatchEvent(new CustomEvent('disconnect', {detail: {clean: true}}));
     }
     focus() {}
@@ -120,14 +121,8 @@ def exercise(page, base, account, *, desktop=False, screenshot=None):
             return socket.close()
         current_socket = socket
 
-        def on_close(*_):
-            if not stream_events or stream_events[-1] != "end":
-                stream_events.append("end")
-            socket.close()
-
-        if desktop:
-            socket.on_close(on_close)
-
+        # Close frames may omit optional code/reason in Playwright's routed sockets.
+        # Observe the mock desktop's disconnect via its explicit end message.
         def on_message(message):
             if message == "end":
                 stream_events.append("end")

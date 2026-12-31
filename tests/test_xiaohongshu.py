@@ -73,7 +73,8 @@ def test_separate_credentials_and_retry_across_sources(workspace, monkeypatch):
     assert client.post(IMPORT, json={"items": [changed, ITEM]}).json() == dict(
         imported=0, duplicates=2, high_intent=0,
     )
-    assert db.query(radar.Alert).count() == db.query(xhs.CommentReceipt).count() == 1
+    assert db.query(xhs.CommentReceipt).count() == 1
+    assert db.query(radar.Alert).count() == 0  # Unknown publication time.
 
 
 def test_external_id_priority_customer_history_and_time(workspace):
@@ -84,7 +85,7 @@ def test_external_id_priority_customer_history_and_time(workspace):
     result = client.post(IMPORT, json={"items": [first, second, first, ITEM | {"author_id": "same"}]})
     assert result.json() == dict(imported=2, duplicates=2, high_intent=2)
     assert db.query(Lead).count() == 2
-    assert db.query(radar.Alert).count() == 1
+    assert db.query(radar.Alert).count() == 0  # Historical comments.
     assert [row.published for row in db.query(radar.CommentStamp).order_by(
         radar.CommentStamp.lead_id
     )] == [datetime(2025, 3, 6, 3, 20), datetime(2025, 1, 1)]
@@ -168,4 +169,5 @@ def test_simultaneous_retries_do_not_double_analyze_or_alert(workspace, monkeypa
     assert len(analysis_calls) == 1
     assert sum(r["imported"] for r in results) == 1
     assert sum(r["duplicates"] for r in results) == 1
-    assert db.query(radar.Alert).count() == db.query(Lead).count() == 1
+    assert db.query(Lead).count() == 1
+    assert db.query(radar.Alert).count() == 0

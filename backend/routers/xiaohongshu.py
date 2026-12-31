@@ -155,6 +155,7 @@ async def receive(batch: Batch, db: Session, source: str):
         leads = await asyncio.gather(*(prepare(item) for _, item in fresh))
         high = sum(lead.intent_level in ("A", "B") for lead in leads)
         for (key, item), lead in zip(fresh, leads):
+            lead._published=item.commented_at
             db.add(lead)
             db.flush()  # CRM stage inheritance and A-level alert run on insert.
             db.add(CommentReceipt(key=key, lead_id=lead.id))

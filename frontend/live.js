@@ -229,7 +229,9 @@ function handleTaskError(e,action,label,task){
   if(task)taskFeedback(e.message);
   else showToast(e.message);
 }
-async function openLogin(next=null,action="view",body={}){
+let previewRetry=0;
+async function openLogin(next=null,action="view",body={},retry=false){
+  if(!retry)previewRetry=0;
   if(!isManager())return;
   const version=++modalVersion;
   ++statusVersion;
@@ -393,7 +395,7 @@ function stopStream(){
   const socket=streamSocket;
   streamSocket=null;
   if(client){
-    try{client.disconnect()}catch{socket?.close()}
+    try{client.disconnect()}catch{socket?.close(1000,"preview closed")}
   }
   resetDesktopUI();
   screenPage=0;
@@ -403,10 +405,10 @@ function stopStream(){
   imageURL="";
   if(!socket||socket.readyState===WebSocket.CLOSED)return;
   closing=new Promise(resolve=>{
-    const timeout=setTimeout(()=>{socket.close();resolve()},2200);
+    const timeout=setTimeout(()=>{socket.close(1000,"timeout");resolve()},2200);
     socket.addEventListener("close",()=>{clearTimeout(timeout);resolve()},{once:true});
     if(socket.readyState===WebSocket.OPEN)socket.send("end");
-    else socket.close();
+    else socket.close(1000,"cancelled");
   });
 }
 function connectScreen(RFB){
@@ -427,7 +429,7 @@ function connectScreen(RFB){
       const msg=JSON.parse(event.data);
       if(msg.error)streamError=msg.error;
       if(msg.desktop===true){
-        if(!desktopMode){ws.close();return}
+        if(!desktopMode){ws.close(1000,"unexpected mode");return}
         try{attachDesktop(ws,RFB,msg.ticket)}
         catch{desktopError(ws,"桌面组件启动失败，请重新连接。")}
         return;
@@ -469,10 +471,21 @@ function connectScreen(RFB){
       }
     });
   };
-  ws.onclose=()=>{
+  ws.onclose=event=>{
     if(ws!==streamSocket)return;
     if(desktopMode)return desktopError(ws);
     stopStream();
+    if(!streamError && !event.wasClean && loginModal.open && !document.hidden && previewRetry<2){
+      const epoch=modalVersion;
+      const delay=++previewRetry*1500;
+      screenNote("画面中断，正在重连…");
+      byId("continue-after-login").hidden=true;
+      setTimeout(()=>{
+        if(epoch===modalVersion&&loginModal.open&&!document.hidden&&!streamSocket)
+          openLogin(afterLogin,"view",{},true);
+      },delay);
+      return;
+    }
     screenNote("连接已断开");
     placeholder(streamError||"无法显示实时画面，请重新连接。");
     byId("reconnect").hidden=false;

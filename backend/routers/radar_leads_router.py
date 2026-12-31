@@ -20,7 +20,7 @@ from backend.database import get_db
 from backend.models import MonitorTask, Lead, DMMessage, VideoTask, User, SocialAccount
 from backend.auth import get_current_user, require_admin
 from backend.browser_status import block_reason
-from backend.task_config import find_task, keyword, search_query, task_city
+from backend.task_config import effective_city, find_task, keyword, search_query, task_city
 from backend.routers.store_router import get_or_create_store
 from backend.adapters.douyin import get_adapter
 from backend.agents.intent_agent import analyze_lead_intent
@@ -91,7 +91,11 @@ def inherit_status(mapper,connection,lead):
 
 @event.listens_for(Lead,"after_insert")
 def notify_sales(mapper,connection,lead):
-    if lead.intent_level!="A" or lead.status=="invalid": return
+    if lead.intent_level!="A" or lead.status in ("invalid","won"): return
+    # Inserts run before the CommentStamp row exists. Never substitute ingestion time.
+    published=getattr(lead,"_published",None)
+    now=datetime.utcnow()
+    if not published or not now-timedelta(hours=1)<=published<=now:return
     if lead.author_id and lead.author_id not in GUESTS:
         recent=connection.execute(select(Alert.id).join(Lead,Lead.id==Alert.ref).where(
             Alert.kind=="lead",Lead.platform==lead.platform,Lead.author_id==lead.author_id,
@@ -101,8 +105,12 @@ def notify_sales(mapper,connection,lead):
 
 @router.get("/sales/alerts")
 def sales_alerts(user:User=Depends(get_current_user),db:Session=Depends(get_db)):
-    rows=db.query(Alert).filter(Alert.created>=datetime.utcnow()-timedelta(days=7)).order_by(Alert.id.desc()).limit(50).all()
+    now=datetime.utcnow()
+    recent_ids=select(CommentStamp.lead_id).where(CommentStamp.published.between(now-timedelta(hours=1),now))
+    rows=db.query(Alert).filter(Alert.created>=now-timedelta(days=7),
+        or_(Alert.kind!="lead",Alert.ref.in_(recent_ids))).order_by(Alert.id.desc()).limit(50).all()
     leads={l.id:l for l in db.query(Lead).filter(Lead.id.in_([a.ref for a in rows if a.kind=="lead"]))}
+    stamps={s.lead_id:s.published for s in db.query(CommentStamp).filter(CommentStamp.lead_id.in_(leads))}
     tasks={t.id:t.target_value for t in db.query(MonitorTask).filter(MonitorTask.id.in_([a.ref for a in rows if a.kind!="lead"]))}
     holds={w.task_id:w.result for w in db.query(VideoWatch).filter(
         VideoWatch.next_run==datetime.max, VideoWatch.task_id.in_(tasks))}
@@ -110,9 +118,13 @@ def sales_alerts(user:User=Depends(get_current_user),db:Session=Depends(get_db))
     for a in rows:
         if a.kind=="lead":
             l=leads.get(a.ref)
-            if not l or l.status=="invalid":continue
-            title="高意向 · "+l.author_name
-            detail=l.content[:100]
+            if not l or l.status in ("invalid","won"):continue
+            stamp=stamps.get(a.ref)
+            if not stamp or not a.created-timedelta(hours=1)<=stamp<=a.created:continue
+            minutes=int((now-stamp).total_seconds()//60)
+            label="紧急" if minutes<5 else "优先" if minutes<15 else "高意向"
+            title=label+" · "+l.author_name
+            detail="评论于 "+(stamp+timedelta(hours=8)).strftime("%m-%d %H:%M")+" · "+l.content[:100]
         else:
             if a.ref not in tasks:continue
             title="采集已暂停" if a.kind=="hold" else "采集失败"
@@ -173,6 +185,14 @@ class CommentStamp(Base):
     published=Column(DateTime,nullable=False,index=True)
 
 
+def save_timed_lead(db,lead,published):
+    lead._published=published
+    db.add(lead)
+    db.flush()
+    if published:
+        db.add(CommentStamp(lead_id=lead.id,published=published))
+
+
 def scan_interval(db,task_id):
     policy=db.get(SchedulePolicy,task_id)
     if policy:return timedelta(minutes=policy.minutes)
@@ -207,7 +227,8 @@ def match_terms(content,terms):
         return "".join(unicodedata.normalize("NFKC",text).casefold().split())
     text=norm(content)
     for word,variants in {
-        "订房":("有房","有包厢","有包间","有没有包","还有包","空房","预订","订包","能订"),
+        "订房":("大包","小包","中包","能坐","坐得下","坐下","容纳","有房","有包厢","有包间","有没有包","还有包","空房","预订","订包","能订"),
+        "怎么联系":("联系电话","联系方式","电话多少","怎么加你","咋联系"),
         "价格":("多少米","多钱","价位","怎么收费","咋收费","什么价","报价","低消"),
         "地址":("怎么走","在哪里","在哪儿","位置","定位"),
     }.items():
@@ -267,6 +288,7 @@ class CreateMonitorTaskRequest(BaseModel):
 
 
 class ImportLeadItem(BaseModel):
+    commented_at: Optional[str] = None
     platform: str = "douyin"
     source_video_title: str = "手动导入同城视频"
     source_video_url: str = ""
@@ -291,6 +313,7 @@ class DMSimulateRequest(BaseModel):
 
 
 class DouyinWebhookPayload(BaseModel):
+    commented_at: Optional[str] = None
     token: str = ""
     event_type: str = "dm"  # dm | comment
     user_id: str = "dy_guest"
@@ -492,6 +515,7 @@ async def create_monitor_task(
     else:
         raise HTTPException(422, "请选择关键词或视频，账号监控需要授权采集服务")
     async with scan_lock:
+        if req.task_type=="keyword":city=effective_city(value,city)
         if find_task(db, req.task_type, value, city):
             raise HTTPException(409, "已存在相同监控任务，请在任务列表中查看")
         task = MonitorTask(platform="douyin",task_type=req.task_type,target_value=value,city_filter=city)
@@ -747,7 +771,7 @@ async def batch_import_leads(
             suggested_replies_json=json.dumps(replies, ensure_ascii=False),
             selected_reply=replies[0]["text"] if replies else "",
         )
-        db.add(lead)
+        save_timed_lead(db,lead,comment_time(item.commented_at))
         created += 1
     db.commit()
     return {"ok": True, "imported": created}
@@ -1012,10 +1036,10 @@ async def douyin_enterprise_webhook(
             replies=[]
             if analysis["intent_level"] in ("A","B"):
                 replies=await generate_anti_ban_replies(comment=payload.content,author_name=payload.user_name,scene_tags=analysis["scene_tags"],store=store)
-            db.add(Lead(platform="douyin",source_type="comment",author_id=payload.user_id,author_name=payload.user_name,
+            save_timed_lead(db,Lead(platform="douyin",source_type="comment",author_id=payload.user_id,author_name=payload.user_name,
                 content=payload.content.strip(),source_video_url=url,source_video_title=payload.video_title,
                 suggested_replies_json=json.dumps(replies,ensure_ascii=False),status="pending",
-                **{k:analysis[k] for k in ("intent_level","intent_score","scene_tags","extracted_needs","ai_reason")}))
+                **{k:analysis[k] for k in ("intent_level","intent_score","scene_tags","extracted_needs","ai_reason")}),comment_time(payload.commented_at))
             db.commit()
             return {"ok":True,"intent_level":analysis["intent_level"]}
     reply_text = ""
@@ -1046,7 +1070,20 @@ async def douyin_enterprise_webhook(
     return {"ok": True, "auto_reply": reply_text}
 
 
+def check_schedule_duplicate(db, task):
+    if task.task_type!="keyword":return
+    from backend.task_config import query_key
+    key=query_key(task.target_value,task.city_filter)
+    others=db.query(MonitorTask).join(VideoWatch,VideoWatch.task_id==MonitorTask.id).filter(
+        MonitorTask.platform==task.platform,MonitorTask.task_type=="keyword",MonitorTask.id!=task.id,
+        VideoWatch.next_run!=datetime.max)
+    for other in others:
+        if query_key(other.target_value,other.city_filter)==key:
+            raise HTTPException(409,f"任务 #{other.id} 正在检查相同搜索词，请先暂停它或调整关键词")
+
 def set_watch(db, task_id, enabled):
+    if enabled:
+        check_schedule_duplicate(db,db.get(MonitorTask,task_id))
     db.query(Alert).filter(Alert.ref==task_id, Alert.kind.in_(("hold","error"))).delete()
     row = db.get(VideoWatch,task_id)
     if enabled:
@@ -1072,6 +1109,7 @@ async def watch(task_id:int,enabled:bool,_:User=Depends(get_current_user),db:Ses
             raise HTTPException(422,"请在自动采集面板创建关键词或视频任务")
         check_owner(db,task_id,_)
         config=db.get(AutoSource,task_id)
+        if enabled:check_schedule_duplicate(db,task)
         if enabled and config and config.mode=="browser":
             from backend.routers import collector
             try:
@@ -1246,10 +1284,7 @@ async def save_comments(db,store,raw_items,source,platform,collector_url):
             selected_reply=replies[0]["text"] if replies else "",
             status="pending",
         )
-        db.add(lead)
-        if published:
-            db.flush()
-            db.add(CommentStamp(lead_id=lead.id,published=published))
+        save_timed_lead(db,lead,published)
         created_count += 1
 
     return created_count,high_intent_count

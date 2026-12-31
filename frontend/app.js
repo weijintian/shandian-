@@ -1173,7 +1173,7 @@ function drawSales(){
   const count=salesFeed.filter(a=>a.id>seen&&!read.has(a.id)).length;
   document.getElementById('sales-badge').textContent=count?'提醒 '+count:'提醒';
   document.getElementById('sales-badge').classList.toggle('new-sales',count>0);
-  document.getElementById('sales-feed').innerHTML=salesFeed.map(a=>`<button class="notice-row ${a.id>seen&&!read.has(a.id)?'fresh':''}" onclick="visitAlert(${a.id})"><strong>${escapeHtml(a.title)}</strong><time>${salesTime(a.time)}</time><span>${escapeHtml(a.detail)}</span></button>`).join('')||'<p>最近 7 天暂无提醒</p>';
+  document.getElementById('sales-feed').innerHTML=salesFeed.map(a=>`<button class="notice-row ${a.id>seen&&!read.has(a.id)?'fresh':''}" onclick="visitAlert(${a.id})"><strong>${escapeHtml(a.title)}</strong><time>${salesTime(a.time)}</time><span>${escapeHtml(a.detail)}</span></button>`).join('')||'<p>暂无即时提醒或采集异常</p>';
 }
 const salesTime=t=>new Date(t).toLocaleString('zh-CN',{month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit'});
 async function checkSales(){
@@ -1186,7 +1186,7 @@ async function checkSales(){
     const newest=feed[0]?.id||0;
     const read=readSalesIds();
     const fresh=feed.filter(a=>!read.has(a.id)&&a.id>Math.max(lastShown,Number(localStorage.getItem(salesKey())||0)));
-    if(newest!==(salesFeed[0]?.id||0)||salesFeed.length!==feed.length||document.getElementById("sales-badge").textContent==="提醒重连中"){
+    if(feed.length!==salesFeed.length||feed.some((a,i)=>a.id!==salesFeed[i]?.id||a.title!==salesFeed[i]?.title||a.detail!==salesFeed[i]?.detail)||document.getElementById("sales-badge").textContent==="提醒重连中"){
       salesFeed=feed;drawSales();
     }
     if(fresh.length){
@@ -1196,7 +1196,7 @@ async function checkSales(){
         try{const n=new Notification(text,{body:'打开工作台查看详情',tag:'sales'});n.onclick=()=>{window.focus();openSales()}}catch{}
       }
     }
-    lastShown=newest;
+    lastShown=Math.max(lastShown,newest);
   }catch{if(owner===token)document.getElementById('sales-badge').textContent='提醒重连中'}
   finally{salesBusy=false}
 }

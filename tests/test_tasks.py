@@ -92,8 +92,10 @@ def test_city_and_edit(workspace):
     assert cd["search_query"] == "成都 KTV"
     assert client.post(AUTO, json=draft("KTV", minutes=60)).status_code == 409
     assert client.post(AUTO, json=draft("KTV", "成都", task_id=tn["id"])).status_code == 409
-    result = client.post(AUTO, json=draft("天津KTV", task_id=cd["id"], terms="价格"))
-    assert result.json()["search_query"] == "天津KTV"
+    assert client.post(AUTO, json=draft("天津KTV", task_id=cd["id"], terms="价格")).status_code==409
+    assert search_query("天津ktv","成都")=="天津ktv"
+    result = client.post(AUTO, json=draft("天津商务KTV", task_id=cd["id"], terms="价格"))
+    assert result.json()["search_query"] == "天津商务KTV"
     assert search_query("天津 美食", "天津市") == "天津 美食"
     items = client.get(TASKS).json()
     assert len(items) == 2 and items[1]["minutes"] == 10
@@ -243,7 +245,7 @@ def test_keyword_ingestion_through_model_and_dedup(workspace, monkeypatch):
     client, session = workspace
     video = "https://www.douyin.com/video/123456"
     comment = {"source_video_url":video, "author_name":"顾客", "author_id":"known_id",
-               "content":"今晚多少钱", "commented_at":"2025-01-01T12:30:00+08:00"}
+               "content":"今晚多少钱", "commented_at":"刚刚"}
     calls = []
 
     async def analyze(content, **kw):

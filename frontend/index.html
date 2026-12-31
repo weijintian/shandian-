@@ -512,7 +512,7 @@
   <div id="toast" class="toast hidden"></div>
   
 <dialog id="sales-dialog"><div class="flex-between"><strong>销售提醒</strong><button class="btn btn-secondary btn-sm" onclick="salesBox.close()">关闭</button></div>
-<p id="notice-help">最近 7 天的高意向咨询和采集异常，最多显示 50 条。</p>
+<p id="notice-help">仅提醒近 1 小时内发布的 A 级评论。旧评论和时间不明的咨询可在客户跟进查看。采集异常保留 7 天，列表最多 50 条。</p>
 <div class="flex-row"><button class="btn btn-primary btn-sm" id="enable-sales" onclick="enableSales()">开启桌面提醒</button><button class="btn btn-secondary btn-sm" onclick="markSales()">全部已读</button></div>
 <div id="sales-feed"></div></dialog><dialog id="screen-box" aria-labelledby="login-state-text">
   <header class="login-head">
@@ -539,8 +539,8 @@
     <button id="continue-after-login" class="btn btn-primary" onclick="continueLogin()" hidden>完成</button>
   </div>
 </dialog>
-<script src="/static/live.js?v=16"></script>
+<script src="/static/live.js?v=17"></script>
 <script src="/static/insights.js?v=8"></script>
-<script src="/static/workflow.js?v=16"></script>
-<script src="/static/app.js?v=15"></script></body>
+<script src="/static/workflow.js?v=17"></script>
+<script src="/static/app.js?v=17"></script></body>
 </html>

@@ -170,6 +170,11 @@ function updatePreview(){
   updateStartLabel();
   const clean=v=>v.normalize("NFKC").trim().replace(/\s+/g," ");
   const city=clean(byId("auto-city").value)||defaultCity, text=clean(field.value);
+  const prefix="天津 北京 上海 重庆 成都 广州 深圳 杭州 南京 武汉 西安 苏州 青岛 济南 长沙 郑州 合肥 厦门 哈尔滨 沈阳 大连 昆明 南宁 宁波 无锡 佛山 福州 石家庄 东莞 珠海 惠州 温州 南昌 贵阳 太原 海口 三亚 兰州 长春 南通 保定 唐山 廊坊".split(" ").find(c=>text.startsWith(c)&&text.slice(c.length).replace(/^市/,"").trim());
+  if(!video&&prefix&&city.replace(/市$/,"")!==prefix){
+    byId("search-preview").textContent="关键词包含"+prefix+"，保存时将使用"+prefix+"。实际搜索词　"+text;
+    return;
+  }
   const query=city&&!text.toLowerCase().includes(city.replace(/市$/,"").toLowerCase())?city+" "+text:text;
   byId("search-preview").textContent=video?"仅检查指定作品，城市用于标记来源。":text?`实际搜索词　${query}　·　城市参与搜索，不代表评论者所在地。`:"请填入关键词，城市会自动合并到搜索词中。";
 }

@@ -14,7 +14,8 @@ PRICE = re.compile(r"多少钱|价格|价位|报价|咋收费|怎么收费|低�
 
 def direct_intent(content: str, industry: str = "KTV") -> Optional[dict]:
     text = re.sub(r"\s+", "", unicodedata.normalize("NFKC", content))
-    if SPAM.search(text):
+    employment = re.search(r"工资|薪资|底薪|薪水|应聘|招不招|求职|在哪(?:里)?上班|在哪工作|还招|招服务员|日结|月薪",text)
+    if employment or SPAM.search(text):
         return dict(intent_level="C", intent_score=8, scene_tags="非消费咨询",
                     extracted_needs="", ai_reason="包含推广、拒绝或已完成预订的表达")
     if re.search("太贵|价格高|价格贵|位置不错|位置好|价格便宜|价格实惠|有房产", text) and not re.search(r"吗|呢|[?]|多少|怎么|想订", text):
@@ -22,6 +23,13 @@ def direct_intent(content: str, industry: str = "KTV") -> Optional[dict]:
                     extracted_needs="", ai_reason="仅评价价格或位置")
 
     hits = []
+    if re.search(r"怎么联系|联系方式|咋联系|电话多少|联系电话|怎么加你|怎么找你|有微信吗|怎么咨询",text):
+        hits.append("联系门店")
+    if industry.upper()=="KTV":
+        if re.search(r"(?:还|今|明|现在|周|有|订|定|空).{0,10}[大中小]包(?:没|吗|嘛|呢|房|厢|间|可|[?]|$)",text):
+            hits.append("咨询包厢")
+        if re.search(r"(?:[一二两三四五六七八九十几多]|\d)(?:个)?(?:人|位).{0,8}(?:坐|容纳|能|可以|包|够|挤|行吗)|能坐几|能容纳|能装几个人",text):
+            hits.append("咨询容量")
     if PRICE.search(text):
         hits.append("询价")
     if re.search(r"地址|在哪|哪里|位置|怎么走|定位|导航到", text):
@@ -33,7 +41,7 @@ def direct_intent(content: str, industry: str = "KTV") -> Optional[dict]:
         hits.append("查空房")
     if not hits:
         return None
-    extras = re.findall(r"今晚|今夜|今天|现在|明晚|明天|周[末一二三四五六日]|\d{1,2}(?:人|位|点)", text)
+    extras = re.findall(r"今晚|今夜|今天|现在|明晚|明天|周[末一二三四五六日]|\d{1,2}(?:个?人|位|点)", text)
     urgent = any(k in extras for k in ("今晚", "今夜", "今天", "现在"))
     return dict(intent_level="A", intent_score=min(99, 85+5*(len(hits)-1)+10*urgent),
                 scene_tags=",".join(hits+extras[:3]), extracted_needs=" · ".join(extras[:3]+hits),

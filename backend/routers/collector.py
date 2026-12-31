@@ -11,7 +11,7 @@ from backend.browser_status import blocked, detect_page, state_payload
 from backend.desktop import for_owner
 from backend.database import get_db
 from backend.models import MonitorTask
-from backend.task_config import find_task, keyword, search_query, task_city
+from backend.task_config import effective_city, find_task, keyword, search_query, task_city
 from backend.routers import radar_leads_router as radar
 
 router=APIRouter(prefix="/api/collector")
@@ -313,12 +313,14 @@ async def automate(cmd:AutoRequest,user=Depends(local),db=Depends(get_db)):
             if task.task_type!=cmd.kind or task.platform!="douyin":
                 raise HTTPException(422,"请另建任务以更改平台或监控类型")
             city=task_city(cmd.city_filter,task.city_filter or store.city)
+            if cmd.kind=="keyword":city=effective_city(url,city)
             if find_task(db,cmd.kind,url,city,exclude=task.id):
                 raise HTTPException(409,"已存在相同目标的监控任务")
             if task.total_leads and (task.target_value!=url or task.city_filter!=city):
                 raise HTTPException(409,"此任务已有线索，请新建任务以保留原目标和城市的统计")
         else:
             city=task_city(cmd.city_filter,store.city)
+            if cmd.kind=="keyword":city=effective_city(url,city)
             task=find_task(db,cmd.kind,url,city)
             if task:
                 radar.check_owner(db,task.id,user)
