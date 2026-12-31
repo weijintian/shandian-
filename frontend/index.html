@@ -539,10 +539,11 @@
       <button class="btn btn-secondary btn-sm" id="reconnect" onclick="reconnectPreview()" hidden>重新连接</button>
       <button class="btn btn-secondary btn-sm" id="check-login" onclick="checkLogin()">重新检查</button>
     </div>
+    <label id="resume-option" hidden><input type="checkbox" id="resume-confirmed"> 本人验证后自动关闭预览并恢复本任务</label>
     <button id="continue-after-login" class="btn btn-primary" onclick="continueLogin()" hidden>完成</button>
   </div>
 </dialog>
-<script src="/static/live.js?v=24"></script>
+<script src="/static/live.js?v=25"></script>
 <script src="/static/insights.js?v=8"></script>
 <script src="/static/workflow.js?v=24"></script>
 <script src="/static/app.js?v=24"></script><dialog id="password-box" onclose="this.querySelector('form').reset();byId('pw-feedback').textContent=''">

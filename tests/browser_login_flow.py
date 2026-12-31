@@ -1,4 +1,4 @@
-"""Run `python tests/browser_login_flow.py` with a local Playwright Chromium.
+﻿"""Run `python tests/browser_login_flow.py` with a local Playwright Chromium.
 
 Only authentication, the workbench UI and read-only app data use the temporary
 FastAPI instance. All collector operations are intercepted before dispatch.
@@ -158,7 +158,7 @@ def exercise(page, base, account, *, desktop=False, screenshot=None):
             return route.fulfill(json=[mine])
         if path.endswith("/watch"):
             watch_requests.append(req.url)
-            return route.abort()
+            return route.fulfill(json={})
         if path.endswith("/run"):
             run_requests.append((req.method, req.url))
             if not trial_confirmed or len(run_requests) != 1:
@@ -432,6 +432,20 @@ def exercise(page, base, account, *, desktop=False, screenshot=None):
     assert run_requests == [("POST", base + TRIAL)], run_requests
     assert not watch_requests and len(submissions) == 2 and not errors, (watch_requests, errors)
     print("PASS verification trial runs once, 428 never enables automatic collection", flush=True)
+    state="verification"
+    stream_events.clear()
+    page.evaluate("checkLogin()")
+    card.get_by_role("button",name=re.compile("处理验证|检查并恢复")).first.click()
+    expect_preview()
+    page.check("#resume-confirmed")
+    check.click()
+    assert not watch_requests
+    state="logged_in"
+    with page.expect_request("**/20/watch?enabled=true",timeout=16000):
+        check.click()
+    expect(modal).to_be_hidden()
+    assert len(watch_requests)==1
+    print("PASS explicit resume after verification")
     if desktop:
         stream_events.clear()
         page.click("#open-login")
@@ -473,3 +487,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+

@@ -80,7 +80,7 @@ _STATUS_LABELS = r"""
 _VISIBLE_STATE = r"""
 () => {
 """ + _STATUS_LABELS + r"""
-  const challenge = /请完成下列验证|请完成安全验证|请先完成验证|请进行安全验证|请完成以下验证|拖动滑块|完成验证后|^安全验证$|^验证中心$/;
+  const challenge = /请完成下列验证|请完成安全验证|请先完成验证|请进行安全验证|请完成以下验证|拖动滑块|滑动滑块|向右滑动完成验证|拖动下方滑块|完成验证后|^安全验证$|^验证中心$/;
   if (!document.body) return "unknown";
   const title = clean(document.title);
   if (identityTitle.test(title) || /安全验证|验证中心|抖音验证|人机验证/.test(title)) return "verification";
@@ -92,6 +92,9 @@ _VISIBLE_STATE = r"""
   // the top-level official self page has this alternative set of signals.
   const selfPage = window === window.top && location.origin === "https://www.douyin.com"
       && location.pathname === "/user/self";
+  const searchPage = window === window.top && location.origin === "https://www.douyin.com"
+      && location.pathname.startsWith("/search/");
+  let personalLink=false, unread=false;
   const profileControls = '[role="switch"],[role="tab"],[role="checkbox"],input[type="checkbox"]';
   const prose = 'p,blockquote,pre,code,figcaption,[data-e2e*="desc"],[data-e2e*="comment"],.post-content,.video-desc';
   const section = /^(?:[🔒🔐]\uFE0F?)?(我的预约|稍后再看|观看历史|批量管理)(?:[(（]?\d+(?:\.\d+)?[万亿kKwW]?\+?[)）]?)?(?:[🔒🔐]\uFE0F?)?$/u;
@@ -110,7 +113,7 @@ _VISIBLE_STATE = r"""
     const text = labelText(el, large);
     const short = !large && text.length <= 60 ? text : "";
     const prompt = promptFor(el, text) || promptState(label);
-    const verify = prompt === "verification" || identity.test(label) || identity.test(short) || challenge.test(short) || isNoticeHeading(el);
+    const verify = prompt === "verification" || identity.test(label) || identity.test(short) || challenge.test(label) || challenge.test(short) || isNoticeHeading(el);
     const error = prompt === "network_error" || offline.test(short);
     const signedOut = login.test(label) || login.test(short);
     const signedIn = accountAction.test(label) || (accountAction.test(short) && (el.closest(ui) || el.closest(control)));
@@ -126,6 +129,11 @@ _VISIBLE_STATE = r"""
       }
       if (personal && el.closest(prose)) personal = undefined;
     }
+    if(searchPage && action && el.closest(ui) && !fromUser(el) && !el.closest(prose)){
+      const caption=label || short;
+      if(caption==="我的" && el.matches('a[href="/user/self"],a[href^="/user/self?"]') && visible(el))personalLink=true;
+      if(/^(消息|私信|通知|朋友)[（(]?[1-9]\d*\+?[）)]?$/.test(caption) && visible(el))unread=true;
+    }
     if (!(verify || error || signedOut || signedIn || personal)) continue;
     if (fromUser(el) || !visible(el)) continue;
     if (verify) return "verification";
@@ -137,7 +145,7 @@ _VISIBLE_STATE = r"""
   }
   if (failed) return "network_error";
   if (needLogin) return "login";
-  return account || (saveLogin && sections.size >= 2) ? "logged_in" : "unknown";
+  return account || (personalLink && unread) || (saveLogin && sections.size >= 2) ? "logged_in" : "unknown";
 }
 """
 

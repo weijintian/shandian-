@@ -32,6 +32,7 @@ def main():
         ('<div class="comment">退出登录</div>', "unknown"),
         ('<div data-e2e="comment-item"><button>退出登录</button></div>', "unknown"),
         ('<span>网络连接失败</span>', "network_error"),
+        (menu+'<button aria-label="向右滑动完成验证"></button>', "verification"),
         (menu, "logged_in"),
         ('<button><span>编辑资料</span></button>', "logged_in"),
         ('<nav><div>切换账号</div></nav>', "logged_in"),
@@ -184,6 +185,12 @@ def main():
             # Resolve all synthetic origins in memory, including redirects or
             # subresources. The browser context remains offline throughout.
             page.route("**/*", lambda route:route.fulfill(content_type="text/html", body="<body></body>"))
+            page.goto("https://www.douyin.com/search/ktv")
+            nav='<nav><a href="/user/self">我的</a><button>朋友<span>10</span></button></nav>'
+            for html,expected in [(nav,"logged_in"),(nav+login,"login"),(nav+notice,"verification"),
+                                  (nav.replace("10",""),"unknown"),("<article>"+nav+"</article>","unknown")]:
+                page.set_content(html)
+                assert visible_page_state(page)==expected,html
             page.goto("https://www.douyin.com/user/self?from_tab=preview")
             for i,(markup,expected) in enumerate(self_cases):
                 page.set_content(markup)

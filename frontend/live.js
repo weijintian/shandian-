@@ -125,7 +125,7 @@ function resolveBlockedTask(id){
   const t=radarTasks.find(t=>t.id===id);
   if(!t?.can_manage)return;
   if(loginState==="logged_in")return changeWatch(id,true);
-  openLogin({label:"恢复定时采集",action:()=>changeWatch(id,true,true),task:t});
+  openLogin({resumeId:id,label:"恢复定时采集",action:()=>changeWatch(id,true,true),task:t});
 }
 function updateStartLabel(){
   const browser=byId("auto-mode").value==="browser";
@@ -180,6 +180,21 @@ async function checkLogin(quiet=false,retry=0){
     const response=await windowCall("status");
     if(seq!==statusVersion||!currentUser||(quiet&&activePointer!==null))return;
     applyLoginState(response);
+    // Require two fresh status reads in the same visible preview.
+    const pending=afterLogin;
+    if(pending?.resumeId && loginModal.open){
+      const ready=response.ready && response.login_state==="logged_in" &&
+        !document.hidden && activePointer===null && byId("resume-confirmed").checked &&
+        !byId("continue-after-login").hidden;
+      if(!ready)pending.confirmedAt=0;
+      else if(!pending.confirmedAt)pending.confirmedAt=Date.now();
+      else if(Date.now()-pending.confirmedAt>=2000){
+        const task=radarTasks.find(t=>t.id===pending.resumeId);
+        byId("resume-confirmed").checked=false;
+        if(task?.can_manage && task.state==="verification" && task.mode==="browser" &&
+           task.target_value===pending.task.target_value)await continueLogin();
+      }
+    }
     // A slow first page load can outlast the status endpoint's timeout.
     // Retry only the read, never the pending action or a desktop connection.
     if(["busy","checking","unknown"].includes(response.login_state)&&!response.preview_active&&!loginModal.open&&retry<5){
@@ -236,6 +251,9 @@ async function openLogin(next=null,action="view",body={},retry=false){
   const version=++modalVersion;
   ++statusVersion;
   afterLogin=next;
+  if(next)next.confirmedAt=0;
+  byId("resume-option").hidden=!next?.resumeId;
+  byId("resume-confirmed").checked=false;
   setDesktopMode(false);
   if(!loginModal.open)loginModal.showModal();
   byId("continue-after-login").hidden=true;
