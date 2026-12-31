@@ -9,12 +9,6 @@ function openSegment(index,platform="all",video="",pending=false,scope=0,recent=
   switchTab("leads");
   window.scrollTo(0,0);
 }
-function openVideoRadar(){
-  switchTab("radar");switchRadarSub("tasks");
-  document.getElementById("radar-type").value="video";
-  document.getElementById("radar-platform").value="douyin";
-  document.getElementById("radar-target").focus();
-}
 function bindDashboard(){
   function bind(node,fn,label){
     node.tabIndex=0;node.setAttribute("role","button");node.title=label;
@@ -30,29 +24,36 @@ function taskLeads(id,segment=1){
   if(t?.task_type==="keyword")return openSegment(segment,"douyin","",false,id);
   if(t)openSegment(segment,"douyin",t.resolved||t.target_value);
 }
-async function changeWatch(id,enabled){
+async function changeWatch(id,enabled,checked=false){
+  const t=radarTasks.find(t=>t.id===id);
+  if(enabled && t?.mode==="browser" && !checked){
+    return withLogin("恢复采集",()=>changeWatch(id,true,true),t);
+  }
   try{
     await api("/api/radar/tasks/"+id+"/watch?enabled="+enabled,{method:"POST"});
     await loadRadarTasks();
-    showToast(enabled?"已开启，可在任务列表查看下次检查时间":"自动扫描已关闭");
-  }catch(e){showToast(e.message)}
+    taskFeedback(enabled?"已启动，正在等待首次检查。可以在任务卡片查看运行结果。":"已暂停定时采集。");
+  }catch(e){handleTaskError(e,()=>changeWatch(id,true,true),"恢复采集",t)}
 }
-function safeVideo(raw){
+function safeVideo(raw,platform=""){
   try{
     const u=new URL(raw);
-    if(u.protocol==="https:"&&["www.douyin.com","douyin.com","m.douyin.com","v.douyin.com"].includes(u.hostname)&&!u.port&&!u.username&&!u.password)return u.href;
+    const dy=["www.douyin.com","douyin.com","m.douyin.com","v.douyin.com"].includes(u.hostname);
+    const xhs=["www.xiaohongshu.com","xiaohongshu.com","m.xiaohongshu.com","xhslink.com","www.xhslink.com"].includes(u.hostname);
+    if(u.protocol==="https:"&&!u.port&&!u.username&&!u.password&&
+       ((dy&&(!platform||platform==="douyin"))||(xhs&&(!platform||platform==="xiaohongshu"))))return u.href;
   }catch{}
   return "";
 }
 function contactTools(l){
   if(l.demo)return '<div class="contact-panel">历史模拟评论 · 仅供演示，请勿联系。</div>';
-  const url=safeVideo(l.source_video_url);
+  const url=safeVideo(l.source_video_url,l.platform);
   const profile=/^[a-zA-Z0-9_-]{1,128}$/.test(l.profile_id||"")?"https://www.douyin.com/user/"+l.profile_id:"";
-  return `<div class="contact-panel"><strong>人工私信</strong><p>核对昵称与原评论，在抖音内发送后再确认。复制不会改变跟进状态。</p>
+  return `<div class="contact-panel"><strong>人工私信</strong><p>核对昵称与原评论，在对应平台发送后再确认。复制不会改变跟进状态。</p>
     <div class="flex-row">
     ${profile?'<a class="btn btn-primary btn-sm" rel="noopener noreferrer" target="_blank" href="'+profile+'">打开用户主页</a>':""}
-    ${url?'<a class="btn btn-secondary btn-sm" rel="noopener noreferrer" target="_blank" href="'+escapeHtml(url)+'">查看来源视频</a>':""}
-    ${!url&&!profile?'<span>无来源链接，请在抖音核实用户身份。</span>':""}
+    ${url?'<a class="btn btn-secondary btn-sm" rel="noopener noreferrer" target="_blank" href="'+escapeHtml(url)+'">查看原作品</a>':""}
+    ${!url&&!profile?'<span>无来源链接，请在原平台核实用户身份。</span>':""}
     <button class="btn btn-secondary btn-sm" onclick="copyLeadInfo(${Number(l.id)})">复制昵称和评论</button>
     ${l.status==="pending"?'<button class="btn btn-success btn-sm" onclick="confirmContact('+Number(l.id)+')">我已发送私信</button>':""}
     </div></div>`;
@@ -65,7 +66,7 @@ function copyLeadInfo(id){
   if(l)copyText(l.author_name+" · "+l.content);
 }
 async function confirmContact(id){
-  if(confirm("确认已在抖音内发送私信？这将标记为已触达。"))await updateLeadStatus(id,"contacted");
+  if(confirm("确认已在原平台发送私信？这将标记为已触达。"))await updateLeadStatus(id,"contacted");
 }
 let token = localStorage.getItem("ktv_token") || "";
 let currentUser = null;
@@ -78,11 +79,12 @@ let sceneChartInst = null;
 
 const TAB_TITLES = {
   dashboard: "门店概览",
-  radar: "线索雷达",
+  radar: "智能获客",
+  insights: "效果分析",
   leads: "客户跟进",
   dm: "私信客服",
   video: "视频工厂",
-  settings: "门店设置",
+  settings: "门店与 AI 设置",
 };
 
 const STATUS_LABELS = {
@@ -113,7 +115,13 @@ async function api(path, options = {}) {
     throw new Error("请重新登录");
   }
   const data = await resp.json().catch(() => ({}));
-  if (!resp.ok) throw new Error(data.detail || "请求失败");
+  if (!resp.ok) {
+    const detail = Array.isArray(data.detail) ? data.detail[0]?.msg : data.detail;
+    const error=new Error(detail || "请求失败");
+    error.loginState=resp.headers.get("X-Collector-State");
+    error.status=resp.status;
+    throw error;
+  }
   return data;
 }
 
@@ -127,6 +135,7 @@ async function handleLogin() {
     });
     token = res.access_token;
     localStorage.setItem("ktv_token", token);
+    document.getElementById("login-password").value="";
     currentUser = res.user;
     enterApp();
   } catch (e) {
@@ -138,10 +147,17 @@ function handleLogout() {
   salesBox.close();salesFeed=[];lastShown=0;document.getElementById('sales-feed').replaceChildren();
   currentBatch=null;document.getElementById("raw-box").hidden=true;document.getElementById("raw-list").replaceChildren();
   hideScreen();
+  resetAccount();
   resetEdge();
   document.getElementById("edge-link").value="";
   token = "";
   currentUser = null;
+  tasksVersion++;
+  radarTasks=[];defaultCity="";editingId=null;
+  byId("ai-result").replaceChildren();
+  byId("next-action").hidden=true;
+  byId("task-list").replaceChildren();
+  for(const field of document.querySelectorAll('input[type=password]'))field.value="";
   localStorage.removeItem("ktv_token");
   document.getElementById("app-view").classList.add("hidden");
   document.getElementById("login-view").classList.remove("hidden");
@@ -151,6 +167,8 @@ async function enterApp() {
   try {
     currentUser = await api("/api/auth/me");
     drawSales();checkSales();
+    document.querySelectorAll('[data-admin],[data-tab="settings"]').forEach(el=>el.hidden=!isManager());
+    switchRadarSub("tasks");
     document.getElementById("login-view").classList.add("hidden");
     document.getElementById("app-view").classList.remove("hidden");
     document.getElementById("current-user-label").textContent = currentUser.display_name;
@@ -163,20 +181,20 @@ async function enterApp() {
 }
 
 function switchTab(tab, focusLeadId = null) {
+  if(tab==="settings"&&!isManager())return;
   if(tab!=="radar")hideScreen();
+  else {switchRadarSub("tasks");if(isManager())checkLogin()}
   document.querySelectorAll(".nav-item").forEach((el) => {
     el.classList.toggle("active", el.dataset.tab === tab);
   });
-  ["dashboard", "radar", "leads", "dm", "video", "settings"].forEach((t) => {
+  ["dashboard", "radar", "leads", "insights", "dm", "video", "settings"].forEach((t) => {
     document.getElementById(`tab-${t}`).classList.toggle("hidden", t !== tab);
   });
   document.getElementById("topbar-page-title").textContent = TAB_TITLES[tab] || "";
 
   if (tab === "dashboard") loadDashboard();
-  if (tab === "radar") {
-    loadRadarTasks();
-    loadAccounts();
-  }
+  if (tab === "radar") loadRadarTasks();
+  if (tab === "insights") loadInsights();
   if (tab === "leads") {
     if (focusLeadId) { clearLeadFilters(); activeLeadId = focusLeadId; }
     loadLeads(focusLeadId);
@@ -190,10 +208,12 @@ function switchTab(tab, focusLeadId = null) {
 async function loadDashboard() {
   document.getElementById("overview-date").textContent = new Date().toLocaleDateString("zh-CN",{year:"numeric",month:"long",day:"numeric",weekday:"long"});
   try {
+    loadRadarTasks();
     const s = await api("/api/dashboard/stats");
-    document.getElementById("topbar-store-pill").textContent = `${s.store_name || "KTV门店"} · ${s.city || ""}`;
+    defaultCity=s.city||"";
+    document.getElementById("topbar-store-pill").textContent = `${s.store_name || "门店"} · ${s.city || ""}`;
     document.getElementById("topbar-llm-pill").innerHTML = s.llm_connected
-      ? `<span class="status-dot"></span> 大模型在线 (${escapeHtml(s.llm_model)})`
+      ? `<span class="status-dot"></span> 已配置 (${escapeHtml(s.llm_model)})`
       : `<span class="status-dot" style="background:#6776d6;"></span> 内置规则引擎模式`;
 
     const pct = n => s.total_leads ? Number((100*n/s.total_leads).toFixed(1)) : 0;
@@ -205,7 +225,7 @@ async function loadDashboard() {
           <div class="kpi-icon violet"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><path d="M12 12 18 6"/></svg></div>
         </div>
         <div class="kpi-value">${Number(s.total_leads).toLocaleString("zh-CN")}</div>
-        <div class="kpi-meta"><span>活跃雷达 ${s.active_tasks} 个</span><span style="color:#0b4bbd;">在线账号 ${s.online_accounts} 个</span></div>
+        <div class="kpi-meta"><span>活跃雷达 ${s.active_tasks} 个</span><span style="color:#0b4bbd;">登记在线 ${s.online_accounts} 个</span></div>
       </div>
       <div class="kpi-card">
         <div class="kpi-top">
@@ -285,19 +305,24 @@ async function loadDashboard() {
       .join("");
     bindDashboard();
     if (typeof Chart !== "undefined") renderDashboardCharts(s);
-    else for(const id of ["trendChart","sceneChart"]){
-      const box=document.getElementById(id).parentElement;
-      if(!box.querySelector("p"))box.insertAdjacentHTML("afterbegin","<p>图表未加载，请检查网络后刷新。</p>");
-      document.getElementById(id).hidden=true;
-    }
+    else if (document.readyState !== "complete") {
+      window.addEventListener("load",()=>{if(token)renderDashboardCharts(s)},{once:true});
+    } else renderDashboardCharts(s);
   } catch (e) {
     showToast(e.message);
   }
 }
 
 function renderDashboardCharts(s) {
-  if(!window.Chart)return;
-  if (typeof Chart === "undefined") return;
+  if(!window.Chart){
+    for(const id of ["trendChart","sceneChart"]){
+      const chart=byId(id),box=chart.parentElement;
+      if(!box.querySelector("p"))box.insertAdjacentHTML("afterbegin","<p>图表未加载，请检查网络后刷新。</p>");
+      chart.hidden=true;
+    }
+    return;
+  }
+
   const tCtx = document.getElementById("trendChart");
   if (trendChartInst) trendChartInst.destroy();
   trendChartInst = new Chart(tCtx, {
@@ -367,87 +392,51 @@ function renderDashboardCharts(s) {
 }
 
 /* ================= 2. Radar & Matrix Accounts ================= */
-function switchRadarSub(sub) {
+function switchRadarSub(sub,task=null) {
+  if(!isManager()&&["accounts","browser"].includes(sub))sub="tasks";
   if(sub!=="browser")hideScreen();
-  ["tasks", "accounts", "import", "browser"].forEach((k) => {
-    document.getElementById(`radar-st-${k}`).classList.toggle("active", k === sub);
-    document.getElementById(`radar-pane-${k}`).classList.toggle("hidden", k !== sub);
-  });
-  if (sub === "accounts") loadAccounts();
-  if(sub==="browser"){edgeAction("status");loadRadarTasks()}
-}
-
-async function loadRadarTasks() {
-  const tasks = await api("/api/radar/tasks");
-  radarTasks=tasks;
-  renderAuto(tasks);
-  if(document.getElementById("run-log").open)loadHistory();
-  const typeMap = { keyword: "同城关键词", account: "对标账号", video: "指定视频" };
-  const platMap = { douyin: "抖音", xiaohongshu: "小红书", kuaishou: "快手" };
-  document.getElementById("radar-task-tbody").innerHTML = tasks
-    .map(
-      (t) => `
-      <tr>
-        <td><span class="badge badge-platform">${platMap[t.platform] || t.platform}</span></td>
-        <td>${typeMap[t.task_type] || t.task_type}</td>
-        <td class="task-target"><strong>${escapeHtml(t.target_value)}</strong><div>${escapeHtml(taskResult(t)||"")}</div></td>
-        <td>${escapeHtml(t.city_filter || "-")}</td>
-        <td><strong>${t.total_leads}</strong></td>
-        <td style="color:var(--text-muted);font-size:12px;">${t.last_run_at ? new Date(t.last_run_at+"Z").toLocaleString("zh-CN",{hour12:false}) : "尚未扫描"}</td>
-        <td>
-          <div class="flex-row">
-            ${!t.mode&&t.platform==="douyin"&&t.task_type==="keyword"?`<button class="btn btn-primary btn-sm" onclick="startExisting(${t.id})">登录并启动搜索</button>`:`<button class="btn btn-primary btn-sm" onclick="runRadarTask(${t.id})" ${t.result==="扫描中"?"disabled":""}>立即扫描</button>`}
-            ${(t.task_type==="video"||t.mode)&&t.platform==="douyin"?`<button class="btn btn-secondary btn-sm" onclick="changeWatch(${t.id},${!t.auto})">${t.auto?"暂停自动扫描":"开启自动扫描"}</button>
-            <button class="btn btn-secondary btn-sm" onclick="taskLeads(${t.id})">查看高意向</button>`:""}
-            <button class="btn btn-danger btn-sm" onclick="deleteRadarTask(${t.id})">删除</button>
-          </div>
-        </td>
-      </tr>`
-    )
-    .join("");
-}
-
-async function createRadarTask() {
-  try {
-  const target = document.getElementById("radar-target").value.trim();
-  if (!target) return showToast("请输入监控目标关键词或链接");
-  if(document.getElementById("radar-type").value==="keyword"&&document.getElementById("radar-platform").value==="douyin"){
-    openSearchPanel();
-    return startAuto();
+  byId("account-strip").hidden=!isManager()||sub==="import";
+  byId("task-feedback").hidden=true;
+  for(const k of ["tasks","accounts","import","browser"]){
+    byId("radar-st-"+k).classList.toggle("active",k===sub);
+    byId("radar-pane-"+k).classList.toggle("hidden",k!==sub);
   }
-  const created=await api("/api/radar/tasks", {
-    method: "POST",
-    body: JSON.stringify({
-      platform: document.getElementById("radar-platform").value,
-      task_type: document.getElementById("radar-type").value,
-      target_value: target,
-      city_filter: document.getElementById("radar-city").value.trim(),
-    }),
-  });
-  document.getElementById("radar-target").value = "";
-  await loadRadarTasks();
-  if(document.getElementById("radar-type").value==="video")await runRadarTask(created.id);
-  else showToast("监控任务创建成功");
-  }catch(e){showToast(e.message)}
+  if(sub==="accounts")loadAccounts();
+  if(sub==="browser"){hideScreen();resetTaskEditor(task);if(isManager())checkLogin()}
+  if(sub==="tasks"&&currentUser)renderTasks();
 }
 
-async function runRadarTask(id) {
-  showToast("正在读取评论并识别意向，请稍候…");
+const pendingTrials=new Set();
+async function runRadarTask(id,checked=false) {
+  const t=radarTasks.find(t=>t.id===id);
+  if(!t?.can_manage||pendingTrials.has(id))return;
+  const label=t.mode==="browser"&&!t.auto?"试跑一次":"立即扫描";
+  if(t.mode==="browser"&&!checked)return withLogin(label,()=>runRadarTask(id,true),t);
+  pendingTrials.add(id);
+  renderTasks();
+  taskFeedback(t.auto?"正在读取评论并识别意向，请稍候…":"本次只扫描一次，不会开启定时采集。正在检查作品和评论…");
   try {
     const res = await api(`/api/radar/tasks/${id}/run?limit=20`, { method: "POST" });
-    showToast(`扫描完成 (${res.mode})：新增 ${res.collected} 条线索，其中高意向 ${res.high_intent} 条！`);
+    taskFeedback(`扫描完成（${res.mode}）。${res.summary||""}新增 ${res.collected} 条线索，其中高意向 ${res.high_intent} 条。${t.auto?"":"定时采集未开启。"}`);
     await loadRadarTasks();
     if(res.high_intent && document.getElementById("radar-pane-browser").classList.contains("hidden"))taskLeads(id);
   } catch (e) {
-    showToast(e.message);
+    handleTaskError(e,()=>runRadarTask(id,true),label,t);
     await loadRadarTasks().catch(()=>{});
+  }finally{
+    pendingTrials.delete(id);
+    if(currentUser)renderTasks();
   }
 }
 
 async function deleteRadarTask(id) {
-  await api(`/api/radar/tasks/${id}`, { method: "DELETE" });
-  showToast("监控任务已删除");
-  loadRadarTasks();
+  const t=radarTasks.find(t=>t.id===id);
+  if(!t||!confirm("确定删除「"+t.target_value+"」和运行记录？历史客户将保留。"))return;
+  try{
+    await api(`/api/radar/tasks/${id}`, { method: "DELETE" });
+    showToast("监控任务已删除");
+    await loadRadarTasks();
+  }catch(e){showToast(e.message)}
 }
 
 async function loadAccounts() {
@@ -465,7 +454,7 @@ async function loadAccounts() {
         <div style="font-size:15px;font-weight:700;margin-bottom:4px;">${escapeHtml(a.account_name)}</div>
         <div style="font-size:12px;color:var(--text-muted);margin-bottom:12px;">同城 POI：${escapeHtml(a.city_poi || "未绑定")}</div>
         <div class="flex-between" style="font-size:12px;margin-bottom:5px;">
-          <span style="color:var(--text-secondary);">今日安全触达配额</span>
+          <span style="color:var(--text-secondary);">今日触达计划</span>
           <strong>${a.today_reply_used} / ${a.daily_reply_limit}</strong>
         </div>
         <div style="height:6px;background:#f3f7fe;border-radius:99px;overflow:hidden;margin-bottom:12px;">
@@ -508,29 +497,6 @@ async function deleteAccount(id) {
   loadAccounts();
 }
 
-async function batchImportLeads() {
-  const raw = document.getElementById("import-text").value.trim();
-  if (!raw) return showToast("请先粘贴评论内容");
-  const items = raw
-    .split("\n")
-    .map((l) => l.trim())
-    .filter(Boolean)
-    .map((line) => {
-      const parts = line.split("|");
-      return parts.length >= 2
-        ? { author_name: parts[0].trim(), content: parts.slice(1).join("|").trim() }
-        : { author_name: "抖音同城用户", content: line };
-    });
-  const source=document.getElementById("import-url").value.trim();
-  if(source&&!safeVideo(source))return showToast("请填写有效的抖音视频链接");
-  items.forEach(item=>item.source_video_url=source);
-  showToast("正在分析导入的评论...");
-  const res = await api("/api/leads/import", { method: "POST", body: JSON.stringify({ items }) });
-  document.getElementById("import-text").value = "";
-  showToast(`成功导入并分析 ${res.imported} 条线索！`);
-  openSegment(1,"douyin",source);
-}
-
 /* ================= 3. Split-Pane CRM ================= */
 async function loadLeads(focus=null) {
   const params = new URLSearchParams({
@@ -551,7 +517,7 @@ async function loadLeads(focus=null) {
   const data=await api(`/api/leads?${params.toString()}`);
   if(request!==leadRequest)return;
   cachedLeads=data;
-  document.getElementById("scope-label").textContent=searchFilter?"关键词 · "+(radarTasks.find(x=>x.id===searchFilter)?.target_value||"") : videoFilter?"当前视频 · "+videoFilter:"";
+  document.getElementById("scope-label").textContent=searchFilter?"关键词 · "+(radarTasks.find(x=>x.id===searchFilter)?.target_value||"任务 #"+searchFilter) : videoFilter?"当前作品 · "+videoFilter:"";
   document.getElementById("lead-pages").innerHTML=params.has("focus")?'<button class="btn btn-secondary btn-sm" onclick="loadLeads()">全部客户</button>':leadOffset||data.length===200?`<button class="btn btn-sm btn-secondary" ${leadOffset?"":"disabled"} onclick="leadOffset-=200;loadLeads()">上一页</button>第 ${leadOffset/200+1} 页<button class="btn btn-sm btn-secondary" ${data.length===200?"":"disabled"} onclick="leadOffset+=200;loadLeads()">下一页</button>`:"";
   document.getElementById("crm-list-count").textContent = `客户线索 · ${cachedLeads.length} 条　${recent==="0"?"按意向分排序":"按评论时间倒序"}`;
 
@@ -608,10 +574,10 @@ function renderLeadDetail() {
       <div>
         <div class="flex-row" style="margin-bottom:4px;">
           <span class="badge badge-${l.intent_level}">${l.intent_level}级意向 · ${l.intent_score}分</span>
-          <span class="badge badge-platform">${l.platform}</span>
+          <span class="badge badge-platform">${channelName(l.platform)}</span>
           <h3 style="font-size:18px;font-weight:700;">${escapeHtml(l.author_name)}</h3>${timeBadge(l)}
         </div>
-        <div style="font-size:12px;color:var(--text-muted);">来源视频：${escapeHtml(l.source_video_title || "抖音同城")}</div>
+        <div style="font-size:12px;color:var(--text-muted);">来源作品：${escapeHtml(l.source_video_title || "抖音同城")}</div>
       </div>
       <div class="flex-row">
         <span style="font-size:12.5px;color:var(--text-secondary);">跟进人：<strong>${escapeHtml(l.assignee_name || "未认领")}</strong></span>
@@ -619,7 +585,7 @@ function renderLeadDetail() {
       </div>
     </div>
 
-    ${l.platform==="douyin"?contactTools(l):""}
+    ${["douyin","xiaohongshu"].includes(l.platform)?contactTools(l):""}
     <div class="pipeline-stepper">
       ${steps
         .map(
@@ -666,7 +632,7 @@ function renderLeadDetail() {
     </div>
 
     <div style="margin-top:16px;padding-top:14px;border-top:1px solid var(--border-subtle);">
-      <label style="display:block;font-size:12px;color:var(--text-secondary);margin-bottom:6px;">跟进备注（订房人数、预计到店时间、微信备注）</label>
+      <label style="display:block;font-size:12px;color:var(--text-secondary);margin-bottom:6px;">跟进备注（服务需求、预计到店时间、后续安排）</label>
       <div class="flex-row">
         <input id="detail-note-input" style="flex:1;" value="${escapeHtml(l.follow_up_notes || "")}" placeholder="例如：已私信发生日券，客户加微预订周六晚8点中包" />
         <button class="btn btn-primary btn-sm" onclick="saveLeadNote(${l.id})">保存备注</button>
@@ -707,7 +673,7 @@ async function exportLeadsCSV() {
   const url = URL.createObjectURL(blob);
   const a = document.createElement("a");
   a.href = url;
-  a.download = "ktv_leads_export.csv";
+  a.download = "leads_export.csv";
   a.click();
   URL.revokeObjectURL(url);
   showToast("已导出 Excel (CSV) 客户线索表");
@@ -836,7 +802,7 @@ async function uploadAsset() {
   if (!fileInput.files.length) return showToast("请选择视频或图片文件");
   const fd = new FormData();
   fd.append("file", fileInput.files[0]);
-  fd.append("tags", document.getElementById("asset-tags").value || "包厢实拍");
+  fd.append("tags", document.getElementById("asset-tags").value || "门店实拍");
   await api("/api/video/assets/upload", { method: "POST", body: fd });
   fileInput.value = "";
   showToast("门店实拍素材上传成功");
@@ -870,7 +836,7 @@ async function createRemixTask() {
   const res = await api("/api/video/tasks/remix", {
     method: "POST",
     body: JSON.stringify({
-      title: document.getElementById("remix-title").value || "KTV实拍混剪",
+      title: document.getElementById("remix-title").value || "门店实拍混剪",
       script_text: document.getElementById("remix-script").value,
       asset_ids: Array.from(selectedAssetIds),
     }),
@@ -900,6 +866,20 @@ async function deleteVideoTask(id) {
 /* ================= 6. Settings & Visual Package Editor ================= */
 async function loadSettings() {
   const s = await api("/api/store");
+  const samples=s.sample_fields||[];
+  byId("sample-notice").hidden=!samples.length;
+  byId("sample-notice").textContent="请核对示例资料（"+samples.join("、")+"）。AI 会忽略未改动的示例值，请换成门店真实信息后保存。";
+  byId("st-industry").value=s.industry||"KTV";
+  byId("st-description").value=s.business_description||"";
+  byId("st-intent").value=s.intent_prompt||"";
+  byId("st-style").value=s.reply_style||"";
+  byId("ai-state").textContent=s.llm_configured?s.llm_model+" · 已配置":"未配置模型";
+  for(const [id,has] of [["st-llm-key",s.llm_configured],["st-kling-key",s.kling_configured],["st-dy-token",s.collector_token_configured]]){
+    byId(id).placeholder=has?"已配置，留空保留原值":"未配置";
+    byId(id).autocomplete="new-password";
+  }
+  byId("ai-result").hidden=true;
+  defaultCity=s.city||"";
   document.getElementById("st-name").value = s.store_name || "";
   document.getElementById("st-city").value = s.city || "";
   document.getElementById("st-district").value = s.district || "";
@@ -953,7 +933,7 @@ function renderPackagesEditor() {
 }
 
 function addPackageRow() {
-  storePackages.push({ name: "新包厢套餐", price: "298元/4小时", detail: "含果盘+酒水" });
+  storePackages.push({ name: "新套餐", price: "", detail: "" });
   renderPackagesEditor();
 }
 
@@ -967,6 +947,10 @@ async function saveStoreSettings() {
     await api("/api/store", {
       method: "PUT",
       body: JSON.stringify({
+        industry: byId("st-industry").value.trim(),
+        business_description: byId("st-description").value,
+        intent_prompt: byId("st-intent").value,
+        reply_style: byId("st-style").value,
         store_name: document.getElementById("st-name").value,
         city: document.getElementById("st-city").value,
         district: document.getElementById("st-district").value,
@@ -984,16 +968,11 @@ async function saveStoreSettings() {
         douyin_collector_token: document.getElementById("st-dy-token").value,
       }),
     });
-    showToast("门店设置已保存并立即生效！");
+    await loadSettings();
+    showToast("已保存，联调将使用新配置");
   } catch (e) {
     showToast("保存失败：" + e.message);
   }
-}
-
-async function testLLM() {
-  showToast("正在检测大模型连通性...");
-  const res = await api("/api/store/test-llm", { method: "POST" });
-  showToast(res.message);
 }
 
 async function createStaffUser() {
@@ -1051,7 +1030,7 @@ document.addEventListener('keydown',event=>{
 });
 
 setInterval(()=>{
-  if(token&&!document.hidden&&!document.getElementById('tab-radar').classList.contains('hidden')&&!document.querySelector('#auto-list select:focus'))loadRadarTasks().catch(()=>{});
+  if(token&&!document.hidden&&!document.getElementById('tab-radar').classList.contains('hidden')&&!document.querySelector('#task-list details[open],#task-list :focus'))loadRadarTasks().catch(()=>{});
 },30000);
 
 let edgeData=null,edgeBusy=false;
@@ -1061,8 +1040,7 @@ function resetEdge(){
   edgeEl('preview').textContent='暂无预览，打开作品后点击读取。';
   edgeEl('save').hidden=edgeEl('results').hidden=true;
   edgeEl('all').checked=false;
-  edgeEl('state').textContent='尚未连接';
-  edgeEl('info').textContent='已释放浏览器，定时任务仍会运行。';
+
 }
 function edgeSelection(){
   const list=[...edgeEl('preview').querySelectorAll('input')];
@@ -1085,7 +1063,7 @@ async function edgeAction(action){
   }
   const save=action==='save';
   if(save&&!edgeData)return;
-  const payload=action==="search"?{text:edgeEl("link").value.trim()}:save?{url:edgeData.url,items:edgeSelection()}:{text:document.getElementById("auto-kind").value==="keyword"?"":edgeEl("link").value.trim()};
+  const payload=action==="search"?{text:edgeEl("link").value.trim(),city_filter:byId("auto-city").value.trim()||defaultCity}:save?{url:edgeData.url,items:edgeSelection()}:{text:document.getElementById("auto-kind").value==="keyword"?"":edgeEl("link").value.trim()};
   if(save&&!payload.items.length)return;
   if(action==='read'||action==='open')resetEdge();
   edgeBusy=true;
@@ -1103,8 +1081,8 @@ async function edgeAction(action){
       return;
     }
     if(!result.open){hideScreen();resetEdge();edgeEl('info').textContent='内置浏览器尚未启动。可点击打开，或等待后台任务启动。';return}
-    edgeEl('state').textContent='内置 Chrome 已连接';
-    if(['view','open','search'].includes(action))showScreen();
+
+    applyLoginState(result);
     edgeEl('info').textContent=result.hint||result.title||'可打开作品预览评论。收起画面后定时任务仍会运行。';
     if(result.items){
       edgeData=result;
@@ -1119,79 +1097,9 @@ async function edgeAction(action){
       edgeSelection();
     }
   }catch(e){edgeEl('info').textContent=e.message}
-  finally{pane.removeAttribute('aria-busy');edgeBusy=false;if(!screenBox.hidden)refreshScreen()}
+  finally{pane.removeAttribute('aria-busy');edgeBusy=false}
 }
 
-async function startAuto(){
-  const button=document.getElementById('auto-start'),mode=document.getElementById('auto-mode').value;
-  const text=edgeEl('link').value.trim();
-  const kind=text.includes('douyin.com/')?'video':document.getElementById('auto-kind').value;
-  if(!text){edgeEl('link').focus();edgeEl('info').textContent='请输入搜索关键词或作品链接';return}
-  button.disabled=true;
-  edgeEl('info').textContent='正在准备自动采集…';
-  try{
-    await api('/api/collector/auto',{method:'POST',body:JSON.stringify({text,mode,kind,terms:document.getElementById("comment-terms").value.trim()})});
-    await loadRadarTasks();
-    edgeEl('info').textContent=mode==='browser'?'任务已开启。请在下方内置浏览器确认登录，随后自动读取，无需手动导入。':'已安排通过授权采集服务自动读取。';
-    if(mode==='browser'){edgeEl('state').textContent='内置 Chrome 已连接';showScreen()}
-  }catch(e){edgeEl('info').textContent=e.message}
-  finally{button.disabled=false}
-}
-function needsVerification(t){
-  return t.mode==='browser'&&!t.auto&&/验证|登录|扫码/.test(t.result||'');
-}
-function taskResult(t){
-  return needsVerification(t)?'请打开内置浏览器完成登录或验证，再点击恢复':t.result;
-}
-function renderAuto(tasks){
-  const rows=tasks.filter(t=>t.mode);
-  const waiting=rows.filter(needsVerification).length;
-  const active=rows.filter(t=>t.auto).length;
-  const summary=document.getElementById('watch-summary');
-  summary.hidden=!rows.length;
-  summary.classList.toggle('attention',waiting>0);
-  summary.textContent='已开启 '+active+' 项 · 待验证 '+waiting+' 项 · 手动暂停 '+(rows.length-active-waiting)+' 项';
-  if(waiting)summary.textContent+='。请在内置浏览器完成验证，然后恢复对应任务。';
-  const el=document.getElementById('auto-list');
-  el.innerHTML=rows.sort((a,b)=>Number(needsVerification(b))-Number(needsVerification(a))).map(t=>`<div class="auto-row" id="watch-${t.id}">
-    <div><span class="badge badge-platform">${t.mode==='browser'?'Google Chrome':'授权 API'}</span>
-    <strong>${t.task_type==="keyword"?"关键词 · ":"作品 · "}${escapeHtml(t.target_value)}</strong>
-    <p>评论筛选 · ${escapeHtml(t.terms||"不限关键词")}</p>
-    <p>${escapeHtml(taskResult(t)||'已暂停')} · 累计 ${t.total_leads} 条</p>
-    <small>${needsVerification(t)?'等待验证':t.result==='扫描中'?'正在读取评论':t.auto?'下次检查 '+new Date(t.next_run).toLocaleString('zh-CN',{hour12:false}):'已暂停'}</small></div>
-    <div class="flex-row">
-    <label class="period">每 <select aria-label="检测间隔" onchange="savePeriod(${t.id},this)">${[5,10,15,30,60].map(v=>'<option value="'+v+'" '+(t.minutes===v?'selected':'')+'>'+v+' 分钟</option>').join('')}</select></label>
-    ${t.mode==='browser'?'<button class="btn btn-secondary btn-sm" onclick="edgeAction(&quot;view&quot;)">查看浏览器</button>':''}
-    <button class="btn btn-secondary btn-sm" onclick="runRadarTask(${t.id})" ${t.result==="扫描中"?"disabled":""}>立即扫描</button>
-    <button class="btn btn-secondary btn-sm" onclick="editRule(${t.id})">编辑筛选</button>
-    <button class="btn btn-secondary btn-sm" onclick="changeWatch(${t.id},${!t.auto})">${t.auto?'暂停':'恢复'}</button>
-    <button class="btn btn-primary btn-sm" onclick="openBatch(${t.id})">评论原文</button>
-    <button class="btn btn-secondary btn-sm" onclick="taskLeads(${t.id},0)">已入库线索</button>
-    <button class="btn btn-primary btn-sm" onclick="recentTask(${t.id})">近 1 小时待跟进</button>
-    <button class="btn btn-primary btn-sm" onclick="taskLeads(${t.id})">查看高意向</button></div>
-    </div>`).join('')||'输入关键词或作品链接并开启后，任务会显示在这里。';
-}
-
-function chooseKind(kind,value){
-  document.getElementById("auto-kind").value=kind;
-  edgeEl("link").placeholder=kind==="keyword"?"例如 天津 KTV":"粘贴视频或图文作品链接";
-  edgeEl("link").value=value??(kind==="keyword"?"KTV":"");
-}
-function openSearchPanel(){
-  const text=document.getElementById("radar-target").value.trim();
-  switchTab("radar");
-  if(text)chooseKind(text.includes("douyin.com/")?"video":"keyword",text);
-  switchRadarSub("browser");
-}
-
-function startExisting(id){
-  const t=radarTasks.find(x=>x.id===id);
-  if(!t)return;
-  chooseKind('keyword',t.target_value);
-  document.getElementById('auto-mode').value='browser';
-  switchRadarSub('browser');
-  startAuto();
-}
 function recentTask(id){
   const t=radarTasks.find(x=>x.id===id);
   if(t)openSegment(1,'douyin',t.task_type==='keyword'?'':t.resolved||t.target_value,true,t.task_type==='keyword'?id:0,60);
@@ -1210,17 +1118,6 @@ setInterval(()=>{
     if(!note||(!note.matches(':focus')&&note.value===note.defaultValue))loadLeads().catch(()=>{});
   }
 },60000);
-
-function editRule(id){
-  const task=radarTasks.find(t=>t.id===id);
-  if(!task)return;
-  switchRadarSub('browser');
-  chooseKind(task.task_type,task.target_value);
-  document.getElementById('comment-terms').value=task.terms||'';
-  document.getElementById('auto-mode').value=task.mode||'browser';
-  document.getElementById('comment-terms').focus();
-  showToast('修改后点击开启自动采集，更新此任务');
-}
 
 let currentBatch=null;
 async function openBatch(id){
@@ -1256,79 +1153,6 @@ function drawBatch(){
   }).join('')||'没有符合当前条件的评论';
 }
 
-const screenBox=document.getElementById('screen-box'), screenImage=document.getElementById('screen-img');
-let frameId='',frameBusy=false,frameEpoch=0,dragStart=null;
-const screenNote=message=>document.getElementById('screen-status').textContent=message;
-function hideScreen(){
-  frameEpoch++;
-  screenBox.hidden=true;
-  screenImage.hidden=true;
-  if(screenImage.src)URL.revokeObjectURL(screenImage.src);
-  screenImage.removeAttribute('src');
-  frameId='';dragStart=null;
-}
-function showScreen(){
-  if(currentUser?.role!=='admin')return showToast('仅管理员可操作内置浏览器');
-  screenBox.hidden=false;
-  screenBox.scrollIntoView({block:'nearest'});
-  refreshScreen();
-}
-async function refreshScreen(){
-  if(!token||screenBox.hidden||document.hidden||frameBusy||dragStart||edgeBusy)return;
-  const epoch=frameEpoch;
-  frameBusy=true;
-  const waiting=setTimeout(()=>{if(epoch===frameEpoch)screenNote('浏览器正在执行任务，完成后自动更新画面')},3500);
-  try{
-    const resp=await fetch('/api/collector/screen',{method:'POST',cache:'no-store',headers:{Authorization:'Bearer '+token}});
-    if(epoch!==frameEpoch)return;
-    if(resp.status===401){handleLogout();return}
-    if(!resp.ok)throw Error((await resp.json()).detail||'暂时没有画面');
-    const blob=await resp.blob();
-    if(epoch!==frameEpoch||dragStart)return;
-    const next=URL.createObjectURL(blob),old=screenImage.src;
-    screenImage.src=next;
-    screenImage.hidden=false;
-    if(old)URL.revokeObjectURL(old);
-    frameId=resp.headers.get('X-Frame-Id');
-    screenNote('服务器画面 · '+new Date().toLocaleTimeString('zh-CN')+' 更新');
-  }catch(e){if(epoch===frameEpoch){frameId='';screenImage.hidden=true;screenNote(e.message)}}
-  finally{clearTimeout(waiting);frameBusy=false}
-}
-function point(e){
-  const r=screenImage.getBoundingClientRect();
-  return [Math.max(0,Math.min(1279,Math.floor(1280*(e.clientX-r.left)/r.width))),Math.max(0,Math.min(799,Math.floor(800*(e.clientY-r.top)/r.height)))];
-}
-async function gesture(start,end,wheel=0){
-  if(!frameId||frameBusy)return;
-  frameBusy=true;
-  const frame=frameId;frameId='';
-  try{
-    await api('/api/collector/gesture',{method:'POST',body:JSON.stringify({frame,x:start[0],y:start[1],end_x:end[0],end_y:end[1],wheel})});
-  }catch(e){screenNote(e.message)}
-  finally{frameBusy=false;setTimeout(refreshScreen,400)}
-}
-screenImage.onpointerdown=e=>{
-  if(e.button!==0||frameBusy||!frameId)return;
-  screenImage.setPointerCapture(e.pointerId);dragStart=point(e);
-};
-screenImage.onpointerup=e=>{
-  if(!dragStart)return;
-  const start=dragStart;dragStart=null;
-  gesture(start,point(e));
-};
-screenImage.onpointercancel=()=>{dragStart=null};
-screenImage.addEventListener('wheel',e=>{
-  if(!e.deltaY)return;
-  e.preventDefault();gesture(point(e),point(e),Math.sign(e.deltaY)*420);
-},{passive:false});
-setInterval(refreshScreen,2500);
-async function savePeriod(id,input){
-  try{
-    await api('/api/radar/tasks/'+id+'/interval?minutes='+Number(input.value),{method:'POST'});
-    showToast('检测间隔已保存');
-  }catch(e){showToast(e.message)}
-  await loadRadarTasks();
-}
 async function loadHistory(){
   const el=document.getElementById('run-items');
   try{
@@ -1392,7 +1216,7 @@ function visitAlert(id){
   drawSales();salesBox.close();
   if(a.kind==='lead')switchTab('leads',a.ref);
   else{
-    openSearchPanel();
+    showTasks();
     const log=document.getElementById('run-log');log.open=true;loadHistory();
     loadRadarTasks().then(()=>document.getElementById('watch-'+a.ref)?.scrollIntoView({block:'center'}));
   }

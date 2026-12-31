@@ -9,6 +9,7 @@ import httpx
 
 from backend.config import OUTPUT_DIR, UPLOAD_DIR, settings
 from backend.models import StoreProfile, MediaAsset
+from backend.agents.industry import store_facts
 from backend.agents.llm_client import chat_completion, safe_parse_json
 
 
@@ -18,16 +19,15 @@ async def generate_ktv_video_script(
     extra_notes: str = "",
     store: Optional[StoreProfile] = None,
 ) -> Dict[str, Any]:
-    """
-    AI 视频脚本创作 Agent：生成高完播率 KTV 爆款短视频脚本、分镜、标题与同城标签。
-    """
-    city = store.city if store else "成都"
-    district = store.district if store else "核心商圈"
-    store_name = store.store_name if store else "星耀派对KTV"
-    highlights = store.highlights if store else "全景巨幕、JBL音响、免费生日布置、超值团购"
+    """根据已保存行业和门店资料生成拍摄脚本。"""
+    profile = store_facts(store)
+    city, district = profile["city"], profile["district"]
+    store_name = profile["store_name"] or "本店"
+    highlights = profile["highlights"] or profile["business_description"]
+    industry = profile["industry"]
 
     system_prompt = (
-        f"你是年产百万播放的本地生活KTV短视频编导，专攻{target_platform}同城流量。"
+        f"你是{industry}短视频编导，请仅使用真实门店资料，不编造价格或优惠。平台为{target_platform}同城流量。"
         "请根据门店卖点和指定场景，创作一条15~25秒高完播、强转化短视频方案，严格输出JSON：\n"
         '{"title":"吸睛标题(带同城词)","hook":"前3秒黄金开头文案","script_text":"完整口播文案(80~140字)",'
         '"storyboard":[{"sec":"0-3s","visual":"画面内容","voiceover":"对应口播","ai_video_prompt":"可用于可灵/即梦生成该镜头的画面提示词"}],'
@@ -37,7 +37,7 @@ async def generate_ktv_video_script(
         f"门店：{store_name}（{city}·{district}）\n"
         f"核心卖点：{highlights}\n"
         f"营销场景：{scene}\n"
-        f"补充要求：{extra_notes or '突出高性价比、氛围感和左下角团购/私信订房引导'}"
+        f"补充要求：{extra_notes or '介绍门店特色与服务流程，引导顾客在平台内咨询'}"
     )
 
     raw = await chat_completion(
@@ -46,39 +46,39 @@ async def generate_ktv_video_script(
     parsed = safe_parse_json(raw)
     if parsed and parsed.get("script_text"):
         return {
-            "title": str(parsed.get("title", f"{city}{scene}必冲的宝藏KTV")),
+            "title": str(parsed.get("title", f"{city}{scene} · {store_name}")),
             "script_text": str(parsed.get("script_text", "")),
             "storyboard": parsed.get("storyboard", []),
-            "captions_tags": str(parsed.get("captions_tags", f"#{city}KTV #{city}夜生活 #{scene}")),
+            "captions_tags": str(parsed.get("captions_tags", f"#{city}{industry} #{scene}")),
         }
 
-    # 爆款模板兜底
     storyboard = [
         {
             "sec": "0-3s",
-            "visual": "赛博霓虹灯光扫过全景巨幕包厢，朋友举杯欢呼慢动作",
-            "voiceover": f"在{city}还在纠结{scene}去哪玩？{district}这家神仙KTV直接封神！",
-            "ai_video_prompt": f"Cyberpunk neon luxury KTV party room, panoramic giant LED screen, laser lights, friends toasting champagne, cinematic 4k, slow motion",
+            "visual": "拍摄门店外景和招牌，交代所在区域",
+            "voiceover": f"在{city}找{industry}？带你看看{store_name}。",
+            "ai_video_prompt": f"{industry}门店外观，竖屏，实景日光。",
         },
         {
             "sec": "3-10s",
-            "visual": "快速切镜：炫酷灯光特写 + JBL音响 + 精致大果盘 + 满满一桌冰镇啤酒",
-            "voiceover": f"{store_name}，不仅音响像开演唱会，{highlights.split('、')[0]}氛围直接拉满！",
-            "ai_video_prompt": "Close up of sparkling ice bucket with beers and colorful fruit platter in moody neon KTV lounge, vibrant party atmosphere",
+            "visual": f"结合{scene}，展示服务流程与细节",
+            "voiceover": f"这里在{district}，{highlights[:60]}。" if district and highlights else
+                         highlights[:60] or f"来看看{scene}的具体安排。",
+            "ai_video_prompt": f"近景拍摄{industry}服务细节，{scene}，自然运镜。",
         },
         {
             "sec": "10-18s",
-            "visual": "展示超值团购价格贴纸 + 快乐合唱氛围 + 引导点击定位/私信",
-            "voiceover": f"现在团购人均几十块就能嗨唱整晚，无隐形消费！{scene}想留网红房的宝子，评论区扣1或直接私我发你内部优惠！",
-            "ai_video_prompt": "Happy young friends singing with wireless microphones under starry ceiling lights in luxury KTV room, joyful energy",
+            "visual": "展示门店信息，提示咨询方式",
+            "voiceover": "想了解时间和费用？欢迎在评论区说说你的需求。",
+            "ai_video_prompt": f"{industry}门店实景，画面下方保留文字空间。",
         },
     ]
     full_script = "".join(s["voiceover"] for s in storyboard)
     return {
-        "title": f"{city}{scene}天花板！{district}这家派对KTV人均几十唱嗨了！",
+        "title": f"{city}{scene} · {store_name}",
         "script_text": full_script,
         "storyboard": storyboard,
-        "captions_tags": f"#{city}KTV #{city}周末去哪玩 #{scene} #{city}夜生活 #{district}探店",
+        "captions_tags": f"#{city}{industry} #{scene} #{city}探店",
     }
 
 

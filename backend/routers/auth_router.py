@@ -59,7 +59,7 @@ def get_me(current_user: User = Depends(get_current_user)):
 
 @router.get("/users")
 def list_users(
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_admin),
     db: Session = Depends(get_db),
 ):
     users = db.query(User).order_by(User.id.asc()).all()

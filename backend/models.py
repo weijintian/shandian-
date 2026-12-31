@@ -51,6 +51,19 @@ class StoreProfile(Base):
     douyin_collector_url = Column(String(256), default="")
     douyin_collector_token = Column(String(256), default="")
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+    guidance = relationship("StoreGuidance", uselist=False, lazy="joined",
+                            cascade="all, delete-orphan")
+
+
+class StoreGuidance(Base):
+    """单独建表，已有门店无需重建表或重写历史数据。"""
+    __tablename__ = "store_guidance"
+
+    store_id = Column(Integer, ForeignKey("store_profiles.id"), primary_key=True)
+    industry = Column(String(64), nullable=False, default="KTV")
+    business_description = Column(Text, nullable=False, default="")
+    intent_prompt = Column(Text, nullable=False, default="")
+    reply_style = Column(Text, nullable=False, default="")
 
 
 class MonitorTask(Base):

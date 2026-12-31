@@ -1,4 +1,6 @@
 import asyncio
+import re
+from collections import Counter
 from sqlalchemy import Column, Integer, DateTime, String
 from backend.database import Base, SessionLocal
 from backend.public_comments import video_url, read_public_comments
@@ -7,16 +9,18 @@ import io
 import json
 from datetime import datetime, timedelta
 from typing import Optional, List
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field, StrictBool
 from sqlalchemy.orm import Session
 from sqlalchemy import func
 
 from backend.config import settings
 from backend.database import get_db
 from backend.models import MonitorTask, Lead, DMMessage, VideoTask, User, SocialAccount
-from backend.auth import get_current_user
+from backend.auth import get_current_user, require_admin
+from backend.browser_status import block_reason
+from backend.task_config import find_task, keyword, search_query, task_city
 from backend.routers.store_router import get_or_create_store
 from backend.adapters.douyin import get_adapter
 from backend.agents.intent_agent import analyze_lead_intent
@@ -100,6 +104,8 @@ def sales_alerts(user:User=Depends(get_current_user),db:Session=Depends(get_db))
     rows=db.query(Alert).filter(Alert.created>=datetime.utcnow()-timedelta(days=7)).order_by(Alert.id.desc()).limit(50).all()
     leads={l.id:l for l in db.query(Lead).filter(Lead.id.in_([a.ref for a in rows if a.kind=="lead"]))}
     tasks={t.id:t.target_value for t in db.query(MonitorTask).filter(MonitorTask.id.in_([a.ref for a in rows if a.kind!="lead"]))}
+    holds={w.task_id:w.result for w in db.query(VideoWatch).filter(
+        VideoWatch.next_run==datetime.max, VideoWatch.task_id.in_(tasks))}
     result=[]
     for a in rows:
         if a.kind=="lead":
@@ -109,8 +115,8 @@ def sales_alerts(user:User=Depends(get_current_user),db:Session=Depends(get_db))
             detail=l.content[:100]
         else:
             if a.ref not in tasks:continue
-            title="需要验证" if a.kind=="hold" else "采集失败"
-            detail=str(tasks[a.ref])[:64]+" · "+("请完成登录或验证并恢复任务" if a.kind=="hold" else "请检查运行记录")
+            title="采集已暂停" if a.kind=="hold" else "采集失败"
+            detail=str(tasks[a.ref])[:64]+" · "+(holds.get(a.ref,"请检查任务状态") if a.kind=="hold" else "请检查运行记录")
         result.append(dict(id=a.id,kind=a.kind,ref=a.ref,title=title,detail=detail,time=a.created.isoformat()+"Z"))
     return result
 
@@ -139,7 +145,7 @@ def history(_:User=Depends(get_current_user),db:Session=Depends(get_db)):
 
 
 @router.post("/radar/tasks/{task_id}/interval")
-def interval_setting(task_id:int,minutes:int,user:User=Depends(get_current_user),db:Session=Depends(get_db)):
+async def interval_setting(task_id:int,minutes:int,user:User=Depends(get_current_user),db:Session=Depends(get_db)):
     check_owner(db,task_id,user)
     if not db.get(AutoSource,task_id) or minutes not in (5,10,15,30,60):
         raise HTTPException(422,"请选择有效的自动任务和检测间隔")
@@ -226,14 +232,38 @@ class AutoSource(Base):
     resolved=Column(String(512),default="")
 
 
+class TaskTransfer(Base):
+    """Persist ownership changes independently from the seven-day scan log."""
+    __tablename__ = "collector_task_transfers"
+    id = Column(Integer, primary_key=True)
+    task_id = Column(Integer, index=True, nullable=False)
+    task_label = Column(String(512), nullable=False)
+    from_owner_id = Column(Integer, nullable=False)
+    to_owner_id = Column(Integer, nullable=False)
+    transferred_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+
+
+class TakeoverRequest(BaseModel):
+    expected_owner_id: int = Field(gt=0)
+    confirm: StrictBool
+
+
 scan_lock = asyncio.Lock()
+manual_scans = set()
+_scheduler_wakeup = None
+POLL_SECONDS = 20
+TEMPORARY_STATES = {"busy", "preview_active", "checking"}
+
+
+def temporary_browser_state(exc):
+    return exc.status_code == 428 and (exc.headers or {}).get("X-Collector-State") in TEMPORARY_STATES
 
 
 class CreateMonitorTaskRequest(BaseModel):
     platform: str = "douyin"
     task_type: str = "keyword"  # keyword | account | video
-    target_value: str
-    city_filter: str = ""
+    target_value: str = Field(min_length=1, max_length=2048)
+    city_filter: str = Field("", max_length=64)
 
 
 class ImportLeadItem(BaseModel):
@@ -245,7 +275,7 @@ class ImportLeadItem(BaseModel):
 
 
 class BatchImportRequest(BaseModel):
-    items: List[ImportLeadItem]
+    items: List[ImportLeadItem] = Field(min_length=1, max_length=20)
 
 
 class UpdateLeadRequest(BaseModel):
@@ -291,15 +321,13 @@ def dashboard_stats(
     dm_count = db.query(func.count(DMMessage.id)).filter(DMMessage.direction == "inbound").scalar() or 0
     online_accounts = db.query(func.count(SocialAccount.id)).filter(SocialAccount.status == "online").scalar() or 0
 
-    # 场景标签分布统计
-    scene_counts = {"生日派对": 0, "公司团建": 0, "朋友聚会": 0, "问价团购": 0, "急需订房": 0, "求推荐咨询": 0}
+    # Match the customer-level totals. Count each tag once per customer.
+    tags = Counter()
     all_tags = db.query(Lead.scene_tags).filter(Lead.id.in_(customers)).all()
     for (tag_str,) in all_tags:
-        if not tag_str:
-            continue
-        for k in scene_counts:
-            if k in tag_str:
-                scene_counts[k] += 1
+        parts = re.split(r"[,，、;；\n]+", tag_str or "")
+        tags.update({tag.strip() for tag in parts if tag.strip()})
+    scene_counts = dict(sorted(tags.items(), key=lambda kv: (-kv[1], kv[0]))[:6])
 
     # 近7天趋势统计
     today = datetime.utcnow().date()
@@ -318,7 +346,7 @@ def dashboard_stats(
     # 最新高意向线索 Top 5
     hot_leads = (
         db.query(Lead,CommentStamp.published).join(CommentStamp,CommentStamp.lead_id==Lead.id)
-        .filter(Lead.intent_level.in_(["A","B"]),Lead.status=="pending",Lead.platform=="douyin",
+        .filter(Lead.intent_level.in_(["A","B"]),Lead.status=="pending",
                 CommentStamp.published>=datetime.utcnow()-timedelta(hours=1))
         .order_by(CommentStamp.published.desc(),Lead.intent_score.desc(),Lead.id.desc())
         .limit(5)
@@ -365,88 +393,170 @@ def dashboard_stats(
         },
         "recent_hot_leads": recent_hot_leads,
         "platforms": [
-            {"name": "抖音", "key": "douyin", "status": "外部采集" if store.douyin_collector_url or settings.DOUYIN_COLLECTOR_URL else "公开视频", "leads": db.query(func.count(Lead.id)).filter(Lead.id.in_(customers)).filter(Lead.platform == "douyin").scalar() or 0},
-            {"name": "小红书", "key": "xiaohongshu", "status": "未接入", "leads": db.query(func.count(Lead.id)).filter(Lead.id.in_(customers)).filter(Lead.platform == "xiaohongshu").scalar() or 0},
+            {"name": "抖音", "key": "douyin", "status": "授权采集" if store.douyin_collector_url or settings.DOUYIN_COLLECTOR_URL else "浏览器 / 公开作品", "leads": db.query(func.count(Lead.id)).filter(Lead.id.in_(customers)).filter(Lead.platform == "douyin").scalar() or 0},
+            {"name": "小红书", "key": "xiaohongshu", "status": "授权导入", "leads": db.query(func.count(Lead.id)).filter(Lead.id.in_(customers)).filter(Lead.platform == "xiaohongshu").scalar() or 0},
             {"name": "快手", "key": "kuaishou", "status": "未接入", "leads": db.query(func.count(Lead.id)).filter(Lead.id.in_(customers)).filter(Lead.platform == "kuaishou").scalar() or 0},
         ],
     }
 
 
+def task_state(task, source, watch, last):
+    if task.platform != "douyin":
+        return "unsupported"
+    if task.id in manual_scans or (watch and watch.result == "扫描中"):
+        return "scanning"
+    if watch:
+        # A manual trial can fail after login on an already paused task.
+        # The latest scan result and the schedule are independent.
+        if last and last.outcome == "error" and last.message[:240] == watch.result:
+            return "error"
+        if watch.next_run == datetime.max:
+            return "verification"
+        return "scheduled"
+    if source:
+        return "paused"
+    return "error" if last and last.outcome == "error" else "manual"
+
+
 @router.get("/radar/tasks")
 def list_monitor_tasks(
-    _: User = Depends(get_current_user),
+    user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
     tasks = db.query(MonitorTask).order_by(MonitorTask.id.desc()).all()
-    policies={r.task_id:r.minutes for r in db.query(SchedulePolicy)}
-    rules={r.task_id:r.terms for r in db.query(CommentRule)}
-    modes={c.task_id:c for c in db.query(AutoSource)}
+    policies = {r.task_id:r.minutes for r in db.query(SchedulePolicy)}
+    rules = {r.task_id:r.terms for r in db.query(CommentRule)}
+    sources = {c.task_id:c for c in db.query(AutoSource)}
     watches = {w.task_id:w for w in db.query(VideoWatch)}
-    return [
-        {
-            "auto": t.id in watches and watches[t.id].next_run!=datetime.max, "result": watches[t.id].result if t.id in watches else "",
-            "next_run": watches[t.id].next_run.isoformat()+"Z" if t.id in watches else "",
-            "minutes":policies.get(t.id,5 if t.task_type=="keyword" else 15),
-            "terms":rules.get(t.id,""),
-            "mode":modes[t.id].mode if t.id in modes else "",
-            "resolved":modes[t.id].resolved if t.id in modes else "",
-            "id": t.id,
-            "platform": t.platform,
-            "task_type": t.task_type,
-            "target_value": t.target_value,
-            "city_filter": t.city_filter,
-            "is_active": t.is_active,
-            "total_leads": t.total_leads,
-            "last_run_at": t.last_run_at.isoformat() if t.last_run_at else None,
-        }
-        for t in tasks
-    ]
+    owners = {uid:name for uid, name in db.query(User.id, User.display_name)}
+    last_ids = select(func.max(ScanLog.id)).where(ScanLog.outcome != "transfer").group_by(ScanLog.task_id)
+    latest = {r.task_id:r for r in db.query(ScanLog).filter(ScanLog.id.in_(last_ids))}
+    rows = []
+    for task in tasks:
+        tid = task.id
+        watch, source, last = watches.get(tid), sources.get(tid), latest.get(tid)
+        enabled = bool(watch and watch.next_run != datetime.max)
+        owner = source.owner_id if source else None
+        can_manage = not source or (user.role == "admin" and user.id == owner)
+        state = task_state(task, source, watch, last)
+        rows.append({
+            "auto": enabled,
+            "state": state,
+            "block_reason": block_reason(watch.result) if state=="verification" else "",
+            "owner_id": owner,
+            "owner_name": owners.get(owner, "已停用管理员" if source else ""),
+            "can_manage": can_manage,
+            "can_takeover": bool(source and user.role == "admin" and user.id != owner),
+            "result": watch.result if watch else ("已暂停" if source else (last.message if last else "")),
+            "last_attempt_at": last.ended.isoformat()+"Z" if last else None,
+            "last_result": last.message if last else "",
+            "last_outcome": last.outcome if last else "",
+            "next_run": watch.next_run.isoformat()+"Z" if enabled else "",
+            "minutes": policies.get(tid, 5 if task.task_type == "keyword" else 15),
+            "terms": rules.get(tid, ""),
+            "mode": source.mode if source else "",
+            "resolved": source.resolved if source else "",
+            "id": tid,
+            "platform": task.platform,
+            "task_type": task.task_type,
+            "target_value": task.target_value,
+            "city_filter": task.city_filter,
+            "search_query": search_query(task.target_value,task.city_filter) if task.task_type == "keyword" else "",
+            "is_active": enabled if source or watch else task.is_active,
+            "total_leads": task.total_leads,
+            "last_run_at": task.last_run_at.isoformat() if task.last_run_at else None,
+        })
+    return rows
 
 
 @router.post("/radar/tasks")
-def create_monitor_task(
+async def create_monitor_task(
     req: CreateMonitorTaskRequest,
     _: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
+    if req.platform != "douyin":
+        raise HTTPException(422,"该平台尚未接入真实数据源，请使用手动导入")
     store = get_or_create_store(db)
-    if req.task_type=="video" and req.platform=="douyin":
-        req.target_value=video_url(req.target_value)
-        if not req.target_value:
-            raise HTTPException(422,"请粘贴 https://www.douyin.com/video/… 或抖音短链接")
-    t = MonitorTask(
-        platform=req.platform,
-        task_type=req.task_type,
-        target_value=req.target_value.strip(),
-        city_filter=req.city_filter.strip() or store.city,
-        is_active=True,
-    )
-    db.add(t)
-    db.commit()
-    db.refresh(t)
-    return {"id": t.id, "message": "监控任务创建成功"}
+    city = task_city(req.city_filter, store.city)
+    if req.task_type == "video":
+        value = video_url(req.target_value)
+        if not value:
+            raise HTTPException(422,"请粘贴抖音视频链接或短链接")
+    elif req.task_type == "keyword":
+        value = keyword(req.target_value)
+    elif req.task_type == "account" and (store.douyin_collector_url or settings.DOUYIN_COLLECTOR_URL):
+        value = req.target_value.strip()
+        if not value or len(value) > 256:
+            raise HTTPException(422, "请填写有效账号")
+    else:
+        raise HTTPException(422, "请选择关键词或视频，账号监控需要授权采集服务")
+    async with scan_lock:
+        if find_task(db, req.task_type, value, city):
+            raise HTTPException(409, "已存在相同监控任务，请在任务列表中查看")
+        task = MonitorTask(platform="douyin",task_type=req.task_type,target_value=value,city_filter=city)
+        db.add(task)
+        db.commit()
+        db.refresh(task)
+        return {"id": task.id, "message": "监控任务创建成功"}
+
+
+@router.post("/radar/tasks/{task_id}/takeover")
+async def take_over_task(
+    task_id: int,
+    req: TakeoverRequest,
+    request: Request,
+    user: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+):
+    from backend.routers import collector
+    collector.local(request, user)
+    if not req.confirm:
+        raise HTTPException(422, "请确认接管任务，原浏览器登录不会随任务移交")
+    async with scan_lock:
+        task = db.get(MonitorTask, task_id)
+        source = db.get(AutoSource, task_id)
+        if not task or not source:
+            raise HTTPException(404, "未找到自动采集任务")
+        previous = source.owner_id
+        if previous == user.id or req.expected_owner_id != previous:
+            raise HTTPException(409, "任务负责人已变化，请刷新列表后重试")
+        release = source.mode == "browser" and not db.query(AutoSource.task_id).join(
+            VideoWatch, VideoWatch.task_id == AutoSource.task_id
+        ).filter(AutoSource.owner_id == previous, AutoSource.mode == "browser",
+                 AutoSource.task_id != task_id, VideoWatch.next_run != datetime.max).first()
+        source.owner_id = user.id
+        task.is_active = False
+        set_watch(db, task_id, False)
+        db.add(TaskTransfer(task_id=task_id, task_label=task.target_value,
+                            from_owner_id=previous, to_owner_id=user.id))
+        old_user = db.get(User, previous)
+        outgoing = old_user.display_name if old_user else "原管理员"
+        record_scan(db,task_id,"transfer",f"{outgoing}（#{previous}）→ {user.display_name}（#{user.id}）接管任务，已暂停")
+        db.commit()
+        if release:
+            await asyncio.get_running_loop().run_in_executor(
+                collector.worker, collector.release_previous_window, previous)
+        return {"id": task_id, "auto": False, "owner_id": user.id, "state": "paused"}
 
 
 @router.delete("/radar/tasks/{task_id}")
-def delete_monitor_task(
+async def delete_monitor_task(
     task_id: int,
     _: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    t = db.query(MonitorTask).filter(MonitorTask.id == task_id).first()
-    if not t:
-        raise HTTPException(status_code=404, detail="任务不存在")
-    check_owner(db,task_id,_)
-    db.query(SchedulePolicy).filter_by(task_id=task_id).delete()
-    db.query(ScanLog).filter_by(task_id=task_id).delete()
-    db.query(RecentBatch).filter_by(task_id=task_id).delete()
-    db.query(CommentRule).filter_by(task_id=task_id).delete()
-    db.query(SearchWork).filter_by(task_id=task_id).delete()
-    db.query(AutoSource).filter_by(task_id=task_id).delete()
-    db.query(VideoWatch).filter_by(task_id=task_id).delete()
-    db.delete(t)
-    db.commit()
-    return {"ok": True}
+    async with scan_lock:
+        task = db.get(MonitorTask, task_id)
+        if not task:
+            raise HTTPException(404, "任务不存在")
+        check_owner(db,task_id,_)
+        set_watch(db,task_id,False)
+        for table in (SchedulePolicy, ScanLog, RecentBatch, CommentRule, SearchWork, AutoSource):
+            db.query(table).filter_by(task_id=task_id).delete()
+        db.delete(task)
+        db.commit()
+        return {"ok": True}
 
 
 @router.post("/radar/tasks/{task_id}/run")
@@ -456,24 +566,41 @@ async def run_monitor_task(
     _: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    check_owner(db,task_id,_)
     async with scan_lock:
+        if not db.get(MonitorTask,task_id):
+            raise HTTPException(404, "任务不存在")
+        check_owner(db,task_id,_)
+        manual_scans.add(task_id)
         try:
             result=await scan_video(task_id,limit,db)
-        except HTTPException as exc:
+        except Exception as exc:
             db.rollback()
-            record_scan(db,task_id,"hold" if exc.status_code==428 else "error",str(exc.detail))
+            error = exc if isinstance(exc,HTTPException) else HTTPException(500,"扫描失败，请检查服务配置")
+            if temporary_browser_state(error):
+                # No scan started. Keep any existing schedule or login hold intact.
+                raise error
+            hold = error.status_code == 428
+            record_scan(db,task_id,"hold" if hold else "error",str(error.detail))
             row=db.get(VideoWatch,task_id)
-            if row:
-                row.result=str(exc.detail)[:240]
-                if exc.status_code==428:
+            if row or hold:
+                if not row:
+                    row=VideoWatch(task_id=task_id)
+                    db.add(row)
+                row.result=str(error.detail)[:240]
+                if hold:
                     row.next_run=datetime.max
             db.commit()
-            raise
-        record_scan(db,task_id,"ok",result.get("summary","")+f"新增 {result['collected']} 条，高意向 {result['high_intent']} 条")
+            raise error
+        finally:
+            manual_scans.discard(task_id)
+        message=result.get("summary","")+f"新增 {result['collected']} 条，高意向 {result['high_intent']} 条"
+        record_scan(db,task_id,"ok",message)
         row=db.get(VideoWatch,task_id)
-        if row:
-            row.result=result.get("summary","")+"新增 {} 条，高意向 {} 条".format(result["collected"],result["high_intent"])
+        if row and row.next_run==datetime.max:
+            # A manual test must never silently restart an automatic schedule.
+            set_watch(db,task_id,False)
+        elif row:
+            row.result=message
             row.next_run=datetime.utcnow()+scan_interval(db,task_id)
         db.commit()
         return result
@@ -482,16 +609,15 @@ async def run_monitor_task(
 def check_owner(db,task_id,user):
     config=db.get(AutoSource,task_id)
     if config and (config.owner_id!=user.id or user.role!="admin"):
-        raise HTTPException(403,"仅创建此任务的管理员可以操作")
+        raise HTTPException(403,"仅当前负责人可操作此任务，其他管理员可先确认接管")
 
 
-async def scan_video(task_id,limit,db):
+async def scan_video(task_id,limit,db,*,scheduled=False):
     task = db.query(MonitorTask).filter(MonitorTask.id == task_id).first()
     if not task:
         raise HTTPException(status_code=404, detail="监控任务不存在")
 
     store = get_or_create_store(db)
-    adapter = get_adapter(task.platform)
     collector_url = store.douyin_collector_url or settings.DOUYIN_COLLECTOR_URL
     collector_token = store.douyin_collector_token or settings.DOUYIN_COLLECTOR_TOKEN
 
@@ -505,23 +631,25 @@ async def scan_video(task_id,limit,db):
     source=task.target_value if task.task_type=="video" else ""
     if config and config.mode=="api" and not collector_url:
         raise HTTPException(422,"授权采集服务未配置，未切换其他来源")
+    if config:
+        admin=db.get(User,config.owner_id)
+        if not admin or not admin.is_active or admin.role!="admin":
+            raise HTTPException(403,"任务负责人已停用，请由其他管理员接管")
     try:
         if config and config.mode=="browser":
             from backend.routers import collector
-            admin=db.get(User,config.owner_id)
-            if not admin or not admin.is_active or admin.role!="admin":
-                raise HTTPException(403,"创建任务的管理员已不可用")
+            await collector.check_browser(config.owner_id,scheduled=scheduled)
             collector_url=""
             if task.task_type=="keyword":
                 visited={w.url:w.checked.isoformat() for w in db.query(SearchWork).filter_by(task_id=task_id)}
                 searched,raw_items,errors=await asyncio.get_running_loop().run_in_executor(
-                    collector.worker,collector.search_comments,config.owner_id,task.target_value,limit,visited)
+                    collector.worker,collector.search_comments,config.owner_id,search_query(task.target_value,task.city_filter or store.city),limit,visited)
             else:
                 source,raw_items=await asyncio.get_running_loop().run_in_executor(
                     collector.worker,collector.auto_read,config.owner_id,task.target_value,limit)
                 config.resolved=source
         elif collector_url:
-            raw_items=await adapter.collect_comments(target_value=task.target_value,task_type=task.task_type,
+            raw_items=await get_adapter(task.platform).collect_comments(target_value=task.target_value,task_type=task.task_type,
                 city=task.city_filter or store.city,limit=limit,collector_url=collector_url,collector_token=collector_token)
         else:
             raw_items=await asyncio.to_thread(read_public_comments,task.target_value,limit)
@@ -585,6 +713,8 @@ async def batch_import_leads(
     db: Session = Depends(get_db),
 ):
     store = get_or_create_store(db)
+    if any(item.platform != "douyin" for item in req.items):
+        raise HTTPException(422, "请选择对应平台的授权导入入口")
     created = 0
     for item in req.items:
         if not item.content.strip():
@@ -916,33 +1046,86 @@ async def douyin_enterprise_webhook(
     return {"ok": True, "auto_reply": reply_text}
 
 
-@router.post("/radar/tasks/{task_id}/watch")
-def watch(task_id:int,enabled:bool,_:User=Depends(get_current_user),db:Session=Depends(get_db)):
-    task=db.get(MonitorTask,task_id)
-    if not task or task.platform!="douyin" or (task.task_type!="video" and not (task.task_type=="keyword" and db.get(AutoSource,task_id))):
-        raise HTTPException(422,"请在自动采集面板创建关键词或视频任务")
-    check_owner(db,task_id,_)
-    row=db.get(VideoWatch,task_id)
-    if enabled and row and row.next_run==datetime.max:
-        row.next_run=datetime.utcnow()
-        row.result="等待恢复扫描"
-    elif enabled and not row:
-        db.add(VideoWatch(task_id=task_id,next_run=datetime.utcnow()))
-    elif not enabled and row:
+def set_watch(db, task_id, enabled):
+    db.query(Alert).filter(Alert.ref==task_id, Alert.kind.in_(("hold","error"))).delete()
+    row = db.get(VideoWatch,task_id)
+    if enabled:
+        if not row:
+            row = VideoWatch(task_id=task_id)
+            db.add(row)
+        row.next_run = datetime.utcnow()
+        row.result = "等待自动扫描"
+        wake = _scheduler_wakeup
+        if wake is not None:
+            # Both creation and resumption commit on the scheduler's event loop.
+            # Wake only after the due row is visible to the scheduler's session.
+            event.listen(db, "after_commit", lambda _: wake.set(), once=True)
+    elif row:
         db.delete(row)
-    db.commit()
-    return {"auto":enabled}
+
+
+@router.post("/radar/tasks/{task_id}/watch")
+async def watch(task_id:int,enabled:bool,_:User=Depends(get_current_user),db:Session=Depends(get_db)):
+    async with scan_lock:
+        task=db.get(MonitorTask,task_id)
+        if not task or task.platform!="douyin" or (task.task_type!="video" and not (task.task_type=="keyword" and db.get(AutoSource,task_id))):
+            raise HTTPException(422,"请在自动采集面板创建关键词或视频任务")
+        check_owner(db,task_id,_)
+        config=db.get(AutoSource,task_id)
+        if enabled and config and config.mode=="browser":
+            from backend.routers import collector
+            try:
+                await collector.check_browser(config.owner_id)
+            except HTTPException as exc:
+                if exc.status_code==428 and not temporary_browser_state(exc):
+                    db.merge(VideoWatch(task_id=task_id,next_run=datetime.max,result=exc.detail))
+                    record_scan(db,task_id,"hold",exc.detail)
+                    db.commit()
+                raise
+        task.is_active=enabled
+        row=db.get(VideoWatch,task_id)
+        if not enabled or not row or row.next_run==datetime.max:
+            set_watch(db,task_id,enabled)
+        db.commit()
+        return {"auto":enabled}
 
 
 async def poll_videos():
+    global _scheduler_wakeup
+    wake = _scheduler_wakeup = asyncio.Event()
+    try:
+        await _poll_videos(wake)
+    finally:
+        if _scheduler_wakeup is wake:
+            _scheduler_wakeup = None
+
+
+async def _wait_for_work(wake):
+    try:
+        await asyncio.wait_for(wake.wait(), timeout=POLL_SECONDS)
+    except asyncio.TimeoutError:
+        pass
+
+
+async def _poll_videos(wake):
     import logging
     with SessionLocal() as db:
         for paused in db.query(VideoWatch).filter_by(next_run=datetime.max):
+            # An older version also paused manual tests when the browser was
+            # busy. Do not silently start them or recreate verification alerts.
+            last = db.query(ScanLog).filter_by(task_id=paused.task_id).filter(
+                ScanLog.outcome != "transfer").order_by(ScanLog.id.desc()).first()
+            if (block_reason(paused.result) in TEMPORARY_STATES or
+                    (last and last.outcome == "error" and last.message[:240] == paused.result)):
+                continue
             if not db.query(Alert.id).filter_by(kind="hold",ref=paused.task_id).first():
                 db.add(Alert(kind="hold",ref=paused.task_id))
         db.query(VideoWatch).filter_by(result="扫描中").update(dict(result="服务重启，等待重试",next_run=datetime.utcnow()))
         db.commit()
     while True:
+        # Clear before taking the due-ID snapshot. Commits during a scan wake
+        # the next pass; the lock and conditional claim prevent duplicate scans.
+        wake.clear()
         try:
             with SessionLocal() as db:
                 db.query(Alert).filter(Alert.created<datetime.utcnow()-timedelta(days=7)).delete()
@@ -954,6 +1137,11 @@ async def poll_videos():
             for i in ids:
                 async with scan_lock:
                     with SessionLocal() as db:
+                        source=db.get(AutoSource,i)
+                        if source and source.mode=="browser":
+                            from backend.routers import collector
+                            if collector.preview_active():
+                                continue
                         now=datetime.utcnow()
                         interval=scan_interval(db,i)
                         claimed=db.query(VideoWatch).filter(VideoWatch.task_id==i,VideoWatch.next_run<=now).update(
@@ -963,10 +1151,19 @@ async def poll_videos():
                             continue
                         outcome="ok"
                         try:
-                            info=await scan_video(i,20,db)
+                            info=await scan_video(i,20,db,scheduled=True)
                             result=info.get("summary","")+"新增 {} 条，高意向 {} 条".format(info["collected"],info["high_intent"])
                         except HTTPException as e:
                             db.rollback()
+                            if temporary_browser_state(e):
+                                # Another preview may start between claiming a task and
+                                # entering Chrome. Retry without recording a failed scan.
+                                db.query(VideoWatch).filter_by(task_id=i).update(dict(
+                                    next_run=datetime.utcnow()+timedelta(seconds=POLL_SECONDS),
+                                    result="浏览器暂忙，稍后自动重试",
+                                ))
+                                db.commit()
+                                continue
                             outcome="hold" if e.status_code==428 else "error"
                             result=str(e.detail)[:220]
                             if e.status_code==428:
@@ -985,7 +1182,7 @@ async def poll_videos():
                         db.commit()
         except Exception:
             logging.exception("video watch failed")
-        await asyncio.sleep(20)
+        await _wait_for_work(wake)
 
 
 async def save_comments(db,store,raw_items,source,platform,collector_url):
@@ -993,6 +1190,7 @@ async def save_comments(db,store,raw_items,source,platform,collector_url):
     high_intent_count = 0
 
     seen=set()
+    pending=[]
     for item in raw_items:
         content=str(item.get("content") or "").strip()
         author_name=str(item.get("author_name") or "社媒用户").strip()
@@ -1010,21 +1208,27 @@ async def save_comments(db,store,raw_items,source,platform,collector_url):
                 db.add(CommentStamp(lead_id=existing.id,published=published))
             continue
 
-        analysis = await analyze_lead_intent(
-            content=content,
-            video_title=item.get("source_video_title", ""),
-            store=store,
-        )
-        replies = []
-        if analysis["intent_level"] in ("A", "B"):
-            high_intent_count += 1
-            replies = await generate_anti_ban_replies(
-                comment=content,
-                author_name=author_name,
-                scene_tags=analysis["scene_tags"],
-                store=store,
-            )
+        pending.append((item, content, author_name, uid, url, published))
 
+    # Wait for all remote calls before flushing any new rows. SQLite must
+    # remain available for sales notes while background scans are in flight.
+    limit=asyncio.Semaphore(3)
+    async def analyze(entry):
+        item, content, author_name, *_ = entry
+        async with limit:
+            analysis = await analyze_lead_intent(
+                content=content, video_title=item.get("source_video_title",""), store=store)
+            replies=[]
+            if analysis["intent_level"] in ("A", "B"):
+                replies = await generate_anti_ban_replies(
+                    comment=content,author_name=author_name,scene_tags=analysis["scene_tags"],store=store)
+            return analysis, replies
+
+    results=await asyncio.gather(*(analyze(entry) for entry in pending))
+    for entry, (analysis, replies) in zip(pending,results):
+        item, content, author_name, uid, url, published=entry
+        if analysis["intent_level"] in ("A","B"):
+            high_intent_count+=1
         lead = Lead(
             platform=platform,
             source_type="comment" if collector_url else "public_video",

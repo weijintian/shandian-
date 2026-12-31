@@ -1,4 +1,4 @@
-from backend.routers import collector
+from backend.routers import collector, insights, xiaohongshu, live_preview
 from contextlib import asynccontextmanager
 from pathlib import Path
 from fastapi import FastAPI
@@ -108,13 +108,15 @@ async def lifespan(_: FastAPI):
     init_seed_data()
     import asyncio
     worker = asyncio.create_task(radar_leads_router.poll_videos())
+    desktop_job = asyncio.create_task(collector.desktop_events())
     _.state.scheduler = worker
     try:
         yield
     finally:
         worker.cancel()
+        desktop_job.cancel()
         await asyncio.get_running_loop().run_in_executor(collector.worker,collector.shutdown)
-        await asyncio.gather(worker,return_exceptions=True)
+        await asyncio.gather(worker,desktop_job,return_exceptions=True)
 
 
 app = FastAPI(
@@ -132,6 +134,9 @@ app.add_middleware(
 )
 
 app.include_router(collector.router)
+app.include_router(live_preview.router)
+app.include_router(insights.router)
+app.include_router(xiaohongshu.router)
 app.include_router(auth_router.router)
 app.include_router(store_router.router)
 app.include_router(radar_leads_router.router)

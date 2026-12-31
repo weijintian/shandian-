@@ -2,17 +2,23 @@
 import asyncio
 import re
 from concurrent.futures import ThreadPoolExecutor
+from typing import Literal, Optional
 from urllib.parse import urlsplit,parse_qs
 from fastapi import APIRouter,Depends,HTTPException,Request
 from pydantic import BaseModel,Field
 from backend.auth import require_admin
+from backend.browser_status import blocked, detect_page, state_payload
+from backend.desktop import for_owner
 from backend.database import get_db
+from backend.models import MonitorTask
+from backend.task_config import find_task, keyword, search_query, task_city
 from backend.routers import radar_leads_router as radar
-from backend.public_comments import parse_rows
 
 router=APIRouter(prefix="/api/collector")
 worker=ThreadPoolExecutor(max_workers=1)
-from backend.embedded import display,Gesture
+STATE_TIMEOUT=5.0
+SELF_PAGE="https://www.douyin.com/user/self"
+from backend.embedded import ActiveTabUnavailable, display,Gesture
 from fastapi import Response
 hostnames={"douyin.com","www.douyin.com","m.douyin.com","v.douyin.com","www.iesdouyin.com","iesdouyin.com"}
 
@@ -43,27 +49,116 @@ def shutdown():
     display.stop()
 
 
+def _drive_desktop():
+    # Route handlers need the sync Playwright event loop even when the
+    # workbench tab is hidden and the operator is in the desktop viewer.
+    if display.desktop is None or display.owner is None:
+        return
+    page=display.current(display.owner)
+    if page:
+        try:
+            page.wait_for_timeout(24)
+        except Exception:
+            if not page.is_closed():
+                display.stop()
+
+
+async def desktop_events():
+    loop=asyncio.get_running_loop()
+    while True:
+        if display.desktop is None:
+            await asyncio.sleep(.25)
+        else:
+            await loop.run_in_executor(worker,_drive_desktop)
+
+
+def release_previous_window(owner_id):
+    """Close only the outgoing user's Chrome. No profile or cookies are moved."""
+    if display.owner == owner_id:
+        display.stop()
+
+
+def preview_active():
+    return getattr(display, "preview_active", False) is True
+
+
+def ambiguous_state(uid):
+    # Chromium may report every tab focused. The worker retains the tab
+    # that stopped a scan. It may block a start but can never authorize it.
+    page=display.attention
+    if display.owner==uid and page is not None and page in display.context.pages:
+        state=detect_page(page)
+        if state in ("verification","network_error","login"):
+            return state
+    return "unknown"
+
+
+def current_state(uid):
+    try:
+        return detect_page(display.current(uid,active=True))
+    except ActiveTabUnavailable:
+        return ambiguous_state(uid)
+    except HTTPException as exc:
+        if exc.status_code == 409:
+            return "busy"
+        raise
+
+
+async def read_status(uid):
+    """A slow page or a queued read is not evidence that the session expired."""
+    try:
+        return await asyncio.wait_for(
+            asyncio.get_running_loop().run_in_executor(worker, current_state, uid), timeout=STATE_TIMEOUT,
+        )
+    except asyncio.TimeoutError:
+        return "checking"
+
+
+async def check_browser(uid, *, scheduled=False):
+    """New user starts require affirmative evidence. A schedule may reopen Chrome."""
+    if preview_active():
+        raise blocked("preview_active")
+    state = await read_status(uid)
+    if preview_active():
+        raise blocked("preview_active")
+    if state == "logged_in" or (scheduled and state in ("closed", "unknown")):
+        return
+    raise blocked(state)
+
+
 def run(action,uid,url):
+    if action=="status":
+        return state_payload(current_state(uid),preview_active())
     display.authorize(uid)
+    if preview_active():
+        raise blocked("preview_active")
     if action=="view":
-        current=display.current(uid)
+        try:
+            current=display.current(uid,active=True)
+        except ActiveTabUnavailable:
+            # Let the desktop owner select the correct tab after reconnecting.
+            return state_payload(ambiguous_state(uid))
         if not current or current.url=="about:blank":
+            # Start on the official self page where the account controls stay
+            # visible even with the avatar menu closed. Reuse any open page.
+            display.navigate(uid,SELF_PAGE)
+        elif detect_page(current)=="network_error" and not display.desktop:
             display.navigate(uid,"https://www.douyin.com/")
     if action=="close":
         shutdown()
     if action=="open":
         display.navigate(uid,url)
-    page=display.current(uid)
+    page=display.current(uid,active=True)
     if not page:
-        return {"open":False}
+        return state_payload("closed")
     work=work_url(page.url)
-    state={"open":True,"url":work,"title":page.title()[:120] if work else ""}
-    try: state["hint"]=page_block(page)
-    except Exception: state["hint"]="页面加载中，请稍后刷新"
+    state=state_payload(detect_page(page),preview_active())
+    state.update(url=work,title=page.title()[:120] if work else "")
     if action=="read":
+        if not state["ready"]:
+            raise blocked(state["login_state"])
         if not work:
             raise HTTPException(422,"请先在采集窗口打开一条具体视频或图文作品")
-        rows=page.locator('[data-e2e="comment-item"]:visible')
         from backend.public_comments import visible_rows
         items=visible_rows(page,20)
         if work_url(page.url)!=work:
@@ -83,6 +178,7 @@ def local(request:Request,user=Depends(require_admin)):
 
 class Command(BaseModel):
     text:str=Field("",max_length=2048)
+    city_filter:str=Field("",max_length=64)
 
 @router.post("/window/{action}")
 async def window(action:str,cmd:Command,user=Depends(local)):
@@ -91,13 +187,25 @@ async def window(action:str,cmd:Command,user=Depends(local)):
     url=target(cmd.text) if action=="open" else ""
     if action=="search":
         from urllib.parse import quote
-        if not 1<=len(cmd.text.strip())<=80:
-            raise HTTPException(422,"请输入搜索词")
-        url="https://www.douyin.com/search/"+quote(cmd.text.strip(),safe="")+"?type=video"
+        query=search_query(keyword(cmd.text),task_city(cmd.city_filter))
+        url="https://www.douyin.com/search/"+quote(query,safe="")+"?type=video"
         action="open"
     try:
-        return await asyncio.get_running_loop().run_in_executor(worker,run,action,user.id,url)
-    except HTTPException: raise
+        if action=="status":
+            result=state_payload(await read_status(user.id),preview_active())
+        else:
+            result=await asyncio.get_running_loop().run_in_executor(worker,run,action,user.id,url)
+        if for_owner(user.id):
+            result["desktop"]=True
+        return result
+    except asyncio.TimeoutError:
+        return state_payload("busy",preview_active())
+    except ActiveTabUnavailable:
+        raise HTTPException(409,"请在 Chrome 中选中抖音页面，再重新检查。") from None
+    except HTTPException as exc:
+        if action in ("view","open") and exc.status_code in (409,502):
+            return state_payload("busy" if exc.status_code==409 else "network_error",preview_active())
+        raise
     except Exception:
         raise HTTPException(409,"窗口正在跳转或已关闭，请稍后刷新状态")
 
@@ -121,28 +229,38 @@ async def save(data:Selection,user=Depends(local),db=Depends(get_db)):
         db.commit()
         return {"collected":count,"high_intent":high}
 
-def page_block(tab):
-    if "验证" in tab.title() or tab.get_by_text(re.compile("请完成下列验证|拖动滑块|安全验证|完成验证后")).first.is_visible():
-        return "抖音要求验证，已暂停。请在内置浏览器 完成验证后恢复任务"
-    if tab.get_by_text(re.compile("扫码登录|请先登录|登录后查看|登录后查看更多评论|登录其他账号")).first.is_visible():
-        return "需要登录，已暂停。请在内置浏览器 扫码后恢复任务"
-    return ""
-
-
 def require_page(tab):
-    reason=page_block(tab)
-    if reason:
-        display.focus(tab)
-        raise HTTPException(428,reason)
+    # Work/search tabs often do not show the account menu. Always pause on a
+    # visible blocker even if the original administrator page was logged in.
+    state=detect_page(tab)
+    if state not in ("logged_in","unknown"):
+        if state!="closed":
+            display.focus(tab)
+        raise blocked(state)
+
+
+def load_work_page(tab,url):
+    try:
+        tab.goto(url,wait_until="domcontentloaded",timeout=30000)
+    except Exception:
+        state=detect_page(tab)
+        if state in ("login","verification"):
+            display.focus(tab)
+            raise blocked(state) from None
+        if not tab.is_closed():
+            tab.close()
+        raise blocked("network_error") from None
 
 
 def auto_read(uid,url,limit):
     """Read in a separate tab without replacing the administrator preview."""
     from backend.public_comments import visible_rows
+    if preview_active():
+        raise blocked("preview_active")
     ctx=display.ensure(uid)
     tab=ctx.new_page()
     try:
-        tab.goto(target(url),wait_until="domcontentloaded",timeout=30000)
+        load_work_page(tab,target(url))
         tab.wait_for_timeout(2200)
         require_page(tab)
         canonical=work_url(tab.url)
@@ -150,8 +268,6 @@ def auto_read(uid,url,limit):
             if "/user/" in tab.url:
                 raise HTTPException(422,"这是作者主页，请改用具体作品链接")
             raise HTTPException(409,"作品未打开，请检查链接或在采集窗口登录")
-        if tab.get_by_text(re.compile("扫码登录|请先登录|完成验证|安全验证|登录后查看评论")).first.is_visible():
-            raise HTTPException(409,"请在内置浏览器完成登录或验证，再点击立即扫描")
         items=visible_rows(tab,limit)
         require_page(tab)
         if work_url(tab.url)!=canonical:
@@ -173,52 +289,73 @@ class AutoRequest(BaseModel):
     kind:str=Field("video",pattern="^(video|keyword)$")
     text:str=Field(min_length=1,max_length=2048)
     mode:str=Field(pattern="^(browser|api)$")
+    city_filter:str=Field("",max_length=64)
+    minutes:Optional[Literal[5,10,15,30,60]]=None
+    task_id:Optional[int]=Field(None,gt=0)
+    enabled:bool=True
+    platform:Literal["douyin"]="douyin"
 
 
 @router.post("/auto")
 async def automate(cmd:AutoRequest,user=Depends(local),db=Depends(get_db)):
-    from datetime import datetime
-    from backend.models import MonitorTask
-    url=cmd.text.strip() if cmd.kind=="keyword" else target(cmd.text)
-    if cmd.kind=="keyword" and (not url or len(url)>80 or "://" in url):
-        raise HTTPException(422,"请输入 1 到 80 字的关键词，例如天津 KTV")
+    url=keyword(cmd.text) if cmd.kind=="keyword" else target(cmd.text)
     if cmd.kind=="video" and not work_url(url) and urlsplit(url).hostname!="v.douyin.com":
         raise HTTPException(422,"请粘贴单条图文或视频的分享链接，不能使用作者主页")
-    store=radar.get_or_create_store(db)
-    if cmd.mode=="api" and not (store.douyin_collector_url or radar.settings.DOUYIN_COLLECTOR_URL):
-        raise HTTPException(422,"门店尚未配置授权采集服务，请先在门店设置中接入")
-    if cmd.mode=="browser":
-        state=await window("status",Command(),user)
-        if not state["open"]:
-            await window("open",Command(text=url if cmd.kind=="video" else ""),user)
     async with radar.scan_lock:
-        lookup=db.query(MonitorTask).filter_by(platform="douyin",task_type=cmd.kind)
-        if cmd.kind=="keyword":
-            from sqlalchemy import func
-            task=lookup.filter(func.lower(MonitorTask.target_value)==url.lower()).first()
+        store=radar.get_or_create_store(db)
+        if cmd.mode=="api" and not (store.douyin_collector_url or radar.settings.DOUYIN_COLLECTOR_URL):
+            raise HTTPException(422,"门店尚未配置授权采集服务，请先在门店设置中接入")
+        if cmd.task_id:
+            task=db.get(MonitorTask,cmd.task_id)
+            if not task:
+                raise HTTPException(404,"任务已不存在，请刷新列表")
+            radar.check_owner(db,task.id,user)
+            if task.task_type!=cmd.kind or task.platform!="douyin":
+                raise HTTPException(422,"请另建任务以更改平台或监控类型")
+            city=task_city(cmd.city_filter,task.city_filter or store.city)
+            if find_task(db,cmd.kind,url,city,exclude=task.id):
+                raise HTTPException(409,"已存在相同目标的监控任务")
+            if task.total_leads and (task.target_value!=url or task.city_filter!=city):
+                raise HTTPException(409,"此任务已有线索，请新建任务以保留原目标和城市的统计")
         else:
-            task=lookup.filter_by(target_value=url).first()
+            city=task_city(cmd.city_filter,store.city)
+            task=find_task(db,cmd.kind,url,city)
+            if task:
+                radar.check_owner(db,task.id,user)
+                if db.get(radar.AutoSource,task.id):
+                    raise HTTPException(409,"已有相同目标的采集任务，请在任务列表中编辑")
+        if cmd.mode=="browser" and cmd.enabled:
+            await check_browser(user.id)
         if not task:
-            task=MonitorTask(platform="douyin",task_type=cmd.kind,target_value=url,city_filter=store.city,is_active=True)
+            task=MonitorTask(platform="douyin",task_type=cmd.kind,target_value=url,city_filter=city)
             db.add(task)
             db.flush()
-        config=db.get(radar.AutoSource,task.id)
-        if config and config.owner_id!=user.id:
-            raise HTTPException(409,"此任务由其他管理员管理")
+        elif task.target_value!=url or task.city_filter!=city:
+            task.target_value=url
+            task.city_filter=city
+            db.query(radar.RecentBatch).filter_by(task_id=task.id).delete()
+            source=db.get(radar.AutoSource,task.id)
+            if source:
+                source.resolved=""
+        task.is_active=cmd.enabled
         db.merge(radar.CommentRule(task_id=task.id,terms=cmd.terms.strip()))
         db.merge(radar.AutoSource(task_id=task.id,mode=cmd.mode,owner_id=user.id))
-        db.merge(radar.VideoWatch(task_id=task.id,next_run=datetime.utcnow(),result="等待自动扫描"))
+        if cmd.minutes is not None:
+            db.merge(radar.SchedulePolicy(task_id=task.id,minutes=cmd.minutes))
+        radar.set_watch(db,task.id,cmd.enabled)
         db.commit()
-        return {"id":task.id,"mode":cmd.mode}
+        return {"id":task.id,"mode":cmd.mode,"auto":cmd.enabled,"city_filter":city,
+                "search_query":search_query(url,city) if cmd.kind=="keyword" else ""}
 
 def search_comments(uid,keyword,limit,visited):
     from urllib.parse import quote
+    if preview_active():
+        raise blocked("preview_active")
     ctx=display.ensure(uid)
     tab=ctx.new_page()
     links={}
     try:
-        tab.goto("https://www.douyin.com/search/"+quote(keyword,safe="")+"?type=video",
-                 wait_until="domcontentloaded",timeout=30000)
+        load_work_page(tab,"https://www.douyin.com/search/"+quote(keyword,safe="")+"?type=video")
         for attempt in range(15):
             tab.wait_for_timeout(1000)
             require_page(tab)
@@ -230,8 +367,11 @@ def search_comments(uid,keyword,limit,visited):
                 break
             if links and attempt>=4:
                 break
-            if attempt in (3,7,11):
+            if links and attempt==3:
                 tab.mouse.wheel(0,760)
+        # A notice can appear after the last list read. Retain a blocked tab
+        # for the owner and never treat it as an empty result set.
+        require_page(tab)
     except HTTPException as exc:
         if exc.status_code==428:
             tab=None
@@ -240,7 +380,7 @@ def search_comments(uid,keyword,limit,visited):
         if tab and not tab.is_closed():
             tab.close()
     if not links:
-        raise HTTPException(422,"没有识别到可见作品，请检查登录状态、搜索词或页面是否变更")
+        raise HTTPException(422,"搜索页未显示可读取的作品链接。请检查实际搜索词和页面加载情况，本次未读取评论。")
     selected=sorted(links,key=lambda x:visited.get(x,""))[:3]
     groups=[]
     errors=0

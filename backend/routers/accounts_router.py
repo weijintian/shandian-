@@ -5,7 +5,7 @@ from sqlalchemy.orm import Session
 
 from backend.database import get_db
 from backend.models import SocialAccount, User
-from backend.auth import get_current_user
+from backend.auth import get_current_user, require_admin
 from backend.routers.store_router import get_or_create_store
 from backend.agents.llm_client import chat_completion, resolve_llm_config
 
@@ -50,7 +50,7 @@ def list_accounts(
 @router.post("/accounts")
 def create_account(
     req: CreateAccountRequest,
-    _: User = Depends(get_current_user),
+    _: User = Depends(require_admin),
     db: Session = Depends(get_db),
 ):
     acc = SocialAccount(
@@ -72,7 +72,7 @@ def create_account(
 def update_account_status(
     acc_id: int,
     req: UpdateAccountStatusRequest,
-    _: User = Depends(get_current_user),
+    _: User = Depends(require_admin),
     db: Session = Depends(get_db),
 ):
     acc = db.query(SocialAccount).filter(SocialAccount.id == acc_id).first()
@@ -86,7 +86,7 @@ def update_account_status(
 @router.delete("/accounts/{acc_id}")
 def delete_account(
     acc_id: int,
-    _: User = Depends(get_current_user),
+    _: User = Depends(require_admin),
     db: Session = Depends(get_db),
 ):
     acc = db.query(SocialAccount).filter(SocialAccount.id == acc_id).first()
@@ -99,7 +99,7 @@ def delete_account(
 
 @router.post("/store/test-llm")
 async def test_llm_connection(
-    _: User = Depends(get_current_user),
+    _: User = Depends(require_admin),
     db: Session = Depends(get_db),
 ):
     store = get_or_create_store(db)
@@ -108,7 +108,7 @@ async def test_llm_connection(
         return {
             "ok": False,
             "mode": "fallback",
-            "message": "未配置大模型 API Key，当前运行在【内置KTV规则引擎】模式（可直接体验全流程，填入 DeepSeek/通义/豆包 Key 后开启真实大模型）。",
+            "message": "未配置大模型 API Key，当前运行在【内置规则引擎】模式（可直接体验全流程，填入 DeepSeek/通义/豆包 Key 后开启真实大模型）。",
         }
     ans = await chat_completion(
         "你是连通性测试助手，请用10个字以内回复确认在线。",

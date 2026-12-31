@@ -1,0 +1,9 @@
+{
+  "dependencies": {
+    "@novnc/novnc": "1.7.0",
+    "chart.js": "4.4.7",
+    "esbuild": "0.25.12"
+  },
+  "name": "workbench-browser-dependencies",
+  "private": true
+}

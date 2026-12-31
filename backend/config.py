@@ -17,7 +17,7 @@ class Settings(BaseSettings):
         extra="ignore",
     )
 
-    APP_NAME: str = "声浪获客 · KTV社媒AI获客智能体"
+    APP_NAME: str = "声浪获客 · 本地生活工作台"
     APP_ENV: str = "development"
     APP_HOST: str = "0.0.0.0"
     APP_PORT: int = 8000
@@ -39,6 +39,7 @@ class Settings(BaseSettings):
 
     DOUYIN_COLLECTOR_URL: str = ""
     DOUYIN_COLLECTOR_TOKEN: str = ""
+    XHS_WEBHOOK_TOKEN: str = ""
     DOUYIN_WEBHOOK_TOKEN: str
 
 

@@ -12,3 +12,4 @@ __pycache__/
 *.pem
 .vscode/
 .idea/
+tools/web-deps/node_modules/
