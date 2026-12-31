@@ -1,0 +1,28 @@
+[Unit]
+Description=Shenglang Sales Workbench
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=shenglang
+Group=shenglang
+WorkingDirectory=/opt/shenglang/app
+Environment=HOME=/opt/shenglang/app/data
+Environment=COLLECTOR_CHROME=/opt/shenglang/chrome/opt/google/chrome/chrome
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=APP_PORT=18763
+ExecStart=/opt/shenglang/venv/bin/python -m uvicorn backend.main:app --host 127.0.0.1 --port 18763 --workers 1 --no-proxy-headers --no-access-log
+Restart=always
+RestartSec=8
+TimeoutStopSec=45
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+NoNewPrivileges=yes
+ReadWritePaths=/opt/shenglang/app/data
+UMask=0077
+MemoryMax=1650M
+TasksMax=512
+
+[Install]
+WantedBy=multi-user.target

@@ -108,6 +108,7 @@ async def lifespan(_: FastAPI):
     init_seed_data()
     import asyncio
     worker = asyncio.create_task(radar_leads_router.poll_videos())
+    _.state.scheduler = worker
     try:
         yield
     finally:
@@ -124,7 +125,7 @@ app = FastAPI(
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:8000","http://127.0.0.1:8000"],
+    allow_origins=[f"http://{h}:{settings.APP_PORT}" for h in ("localhost","127.0.0.1")],
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -146,7 +147,10 @@ if FRONTEND_DIR.exists():
 
 @app.get("/health")
 def health_check():
-    return {"status": "ok", "app": settings.APP_NAME}
+    from fastapi.responses import JSONResponse
+    job = getattr(app.state,"scheduler",None)
+    ok = job is not None and not job.done()
+    return JSONResponse({"status":"ok" if ok else "degraded","scheduler":"running" if ok else "stopped","app":settings.APP_NAME},status_code=200 if ok else 503)
 
 
 @app.get("/")

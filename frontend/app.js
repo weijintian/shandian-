@@ -296,6 +296,7 @@ async function loadDashboard() {
 }
 
 function renderDashboardCharts(s) {
+  if(!window.Chart)return;
   if (typeof Chart === "undefined") return;
   const tCtx = document.getElementById("trendChart");
   if (trendChartInst) trendChartInst.destroy();
@@ -1079,7 +1080,7 @@ edgeEl('all').onchange=()=>{
 async function edgeAction(action){
   if(edgeBusy)return;
   if(currentUser?.role!=='admin'||!['127.0.0.1','localhost','[::1]'].includes(location.hostname)){
-    edgeEl('info').textContent='请在服务所在电脑使用管理员账号访问 http://127.0.0.1:8000';
+    edgeEl('info').textContent='请通过本机安全入口使用管理员账号访问';
     return;
   }
   const save=action==='save';
@@ -1412,4 +1413,5 @@ async function loadJourney(id,el){
 setInterval(checkSales,5000);
 window.addEventListener('focus',checkSales);
 
+document.getElementById('hook-base').textContent=location.origin;
 if(token)enterApp();

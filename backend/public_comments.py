@@ -1,3 +1,4 @@
+import os
 """Read visible public comments only. No persistent account or browser storage."""
 import re
 from urllib.parse import urlsplit
@@ -23,7 +24,7 @@ def read_public_comments(target, limit):
         return route.abort()
     with sync_playwright() as pw:
         try:
-            browser = pw.chromium.launch(channel="chrome",headless=True)
+            browser = pw.chromium.launch(headless=True,**({"executable_path":os.environ["COLLECTOR_CHROME"]} if os.getenv("COLLECTOR_CHROME") else {"channel":"chrome"}))
         except Exception:
             raise RuntimeError("未找到可用的 Chrome，请配置授权采集服务或手动导入")
         try:

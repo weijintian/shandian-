@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>声浪获客 AI · KTV 社媒全链路获客与视频矩阵系统</title>
-  <link rel="stylesheet" href="/static/styles.css?v=4" />
+  <link rel="stylesheet" href="/static/styles.css?v=5" />
   <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.7/dist/chart.umd.min.js"></script>
 </head>
 <body>
@@ -342,7 +342,7 @@
               <p style="font-size:13px;color:var(--text-secondary);margin-bottom:12px;">
                 部署到云服务器后，将抖音开放平台 / 来客 / 第三方企业号客服推送指向以下地址，系统 24 小时自动接待并沉淀高意向客源：
               </p>
-              <div class="quote-box" style="font-family:monospace;font-size:12.5px;">POST http://你的服务器IP或域名:8000/api/webhooks/douyin</div>
+              <div class="quote-box" style="font-family:monospace;font-size:12.5px;">POST <span id="hook-base"></span>/api/webhooks/douyin</div>
               <pre style="background:#f3f7fe;border:1px solid var(--border-subtle);padding:14px;border-radius:10px;font-size:12px;overflow-x:auto;margin-top:12px;color:#425977;">{
   "token": "ktv_douyin_webhook_2026",
   "event_type": "dm",
@@ -525,5 +525,5 @@
 <dialog id="sales-dialog"><div class="flex-between"><strong>销售提醒</strong><button class="btn btn-secondary btn-sm" onclick="salesBox.close()">关闭</button></div>
 <p id="notice-help">最近 7 天的高意向咨询和采集异常，最多显示 50 条。</p>
 <div class="flex-row"><button class="btn btn-primary btn-sm" id="enable-sales" onclick="enableSales()">开启桌面提醒</button><button class="btn btn-secondary btn-sm" onclick="markSales()">全部已读</button></div>
-<div id="sales-feed"></div></dialog><script src="/static/app.js?v=4"></script></body>
+<div id="sales-feed"></div></dialog><script src="/static/app.js?v=5"></script></body>
 </html>

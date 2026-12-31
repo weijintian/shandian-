@@ -1,3 +1,4 @@
+import os
 """Server-owned Chrome. All Playwright operations stay on the collector worker."""
 from urllib.parse import urlsplit
 import time
@@ -60,7 +61,7 @@ class Display:
         try:
             self.pw=sync_playwright().start()
             self.context=self.pw.chromium.launch_persistent_context(
-                str(folder),channel="chrome",headless=True,
+                str(folder),headless=True,**({"executable_path":os.environ["COLLECTOR_CHROME"]} if os.getenv("COLLECTOR_CHROME") else {"channel":"chrome"}),
                 viewport={"width":WIDTH,"height":HEIGHT},locale="zh-CN",
                 timezone_id="Asia/Shanghai",accept_downloads=False,
                 args=["--mute-audio"],chromium_sandbox=True)
