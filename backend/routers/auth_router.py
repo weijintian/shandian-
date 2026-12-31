@@ -34,7 +34,7 @@ def login(req: LoginRequest, db: Session = Depends(get_db)):
         raise HTTPException(status_code=400, detail="账号或密码错误")
     if not user.is_active:
         raise HTTPException(status_code=403, detail="该员工账号已被停用")
-    token = create_access_token(user.id, user.username, user.role)
+    token = create_access_token(user.id, user.username, user.role,user.password_hash)
     return {
         "access_token": token,
         "token_type": "bearer",
@@ -82,6 +82,8 @@ def create_user(
     _: User = Depends(require_admin),
     db: Session = Depends(get_db),
 ):
+    if not req.username.strip() or not 12<=len(req.password)<=256:
+        raise HTTPException(422,"请填写账号和 12 至 256 位密码")
     exists = db.query(User).filter(User.username == req.username.strip()).first()
     if exists:
         raise HTTPException(status_code=400, detail="该登录账号已存在")
@@ -112,3 +114,18 @@ def toggle_user(
     u.is_active = not u.is_active
     db.commit()
     return {"id": u.id, "is_active": u.is_active}
+
+class PasswordChange(BaseModel):
+    current: str
+    new_password: str
+
+
+@router.post("/password")
+def change_password(req:PasswordChange,user:User=Depends(get_current_user),db:Session=Depends(get_db)):
+    if not verify_password(req.current,user.password_hash):
+        raise HTTPException(400,"当前密码不正确")
+    if not 12<=len(req.new_password)<=256 or req.current==req.new_password:
+        raise HTTPException(422,"请使用与旧密码不同的 12 至 256 位密码")
+    user.password_hash=hash_password(req.new_password)
+    db.commit()
+    return {"ok":True}

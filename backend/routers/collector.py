@@ -1,16 +1,18 @@
 """Local administrator controls for the embedded Chrome collector."""
 import asyncio
 import re
+from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
 from typing import Literal, Optional
-from urllib.parse import urlsplit,parse_qs
+from urllib.parse import urlsplit,quote
+from backend.search_results import HOSTS as hostnames, work_url, wait_for_results, SEARCH_MESSAGES
 from fastapi import APIRouter,Depends,HTTPException,Request
 from pydantic import BaseModel,Field
 from backend.auth import require_admin
 from backend.browser_status import blocked, detect_page, state_payload
 from backend.desktop import for_owner
 from backend.database import get_db
-from backend.models import MonitorTask
+from backend.models import MonitorTask, StoreProfile
 from backend.task_config import effective_city, find_task, keyword, search_query, task_city
 from backend.routers import radar_leads_router as radar
 
@@ -20,7 +22,7 @@ STATE_TIMEOUT=5.0
 SELF_PAGE="https://www.douyin.com/user/self"
 from backend.embedded import ActiveTabUnavailable, display,Gesture
 from fastapi import Response
-hostnames={"douyin.com","www.douyin.com","m.douyin.com","v.douyin.com","www.iesdouyin.com","iesdouyin.com"}
+
 
 def target(text):
     if not text.strip():
@@ -34,16 +36,6 @@ def target(text):
             if path:
                 return "https://"+u.netloc+path.group()
     raise HTTPException(422,"请粘贴抖音分享文本、作品链接或作者主页")
-
-def work_url(raw):
-    u=urlsplit(raw)
-    if u.scheme!="https" or u.netloc not in hostnames:
-        return ""
-    modal=parse_qs(u.query).get("modal_id",[""])[0]
-    if modal.isdigit():
-        return "https://www.douyin.com/video/"+modal
-    m=re.fullmatch(r"/(?:(?:jingxuan|share)/)?(video|note)/(\d+)/?",u.path)
-    return "https://www.douyin.com/"+m[1]+"/"+m[2] if m else ""
 
 def shutdown():
     display.stop()
@@ -160,7 +152,7 @@ def run(action,uid,url):
         if not work:
             raise HTTPException(422,"请先在采集窗口打开一条具体视频或图文作品")
         from backend.public_comments import visible_rows
-        items=visible_rows(page,20)
+        items=visible_rows(page,20,check_page=require_page)
         if work_url(page.url)!=work:
             raise HTTPException(409,"页面已切换，请重新读取")
         if not items:
@@ -186,7 +178,6 @@ async def window(action:str,cmd:Command,user=Depends(local)):
         raise HTTPException(404)
     url=target(cmd.text) if action=="open" else ""
     if action=="search":
-        from urllib.parse import quote
         query=search_query(keyword(cmd.text),task_city(cmd.city_filter))
         url="https://www.douyin.com/search/"+quote(query,safe="")+"?type=video"
         action="open"
@@ -229,6 +220,31 @@ async def save(data:Selection,user=Depends(local),db=Depends(get_db)):
         db.commit()
         return {"collected":count,"high_intent":high}
 
+def check_memory(group=None):
+    """Leave headroom for FastAPI and Chrome before a cgroup OOM kills both."""
+    try:
+        if group is None:
+            if Path("/proc/self/cgroup").read_text().strip()!="0::/system.slice/shenglang.service":
+                return
+            group=Path("/sys/fs/cgroup/system.slice/shenglang.service")
+        maximum=int((group/"memory.max").read_text())
+        used=int((group/"memory.current").read_text())
+        inactive=int(dict(line.split() for line in (group/"memory.stat").read_text().splitlines()).get("inactive_file",0))
+    except (OSError,ValueError):
+        return
+    if used-inactive>maximum-192*1024**2:
+        raise HTTPException(503,"工作台内存接近上限，已停止本轮采集。请关闭多余的浏览器标签页或检查服务内存配置。")
+
+
+def skip_playback(route):
+    """Only for scan tabs. Keep the shared navigation guard and all page controls."""
+    req=route.request
+    if not req.is_navigation_request() and (req.resource_type=="media" or
+            urlsplit(req.url).path.lower().endswith((".mp4",".webm",".m4s",".m3u8"))):
+        return route.abort()
+    return route.fallback()
+
+
 def require_page(tab):
     # Work/search tabs often do not show the account menu. Always pause on a
     # visible blocker even if the original administrator page was logged in.
@@ -237,11 +253,14 @@ def require_page(tab):
         if state!="closed":
             display.focus(tab)
         raise blocked(state)
+    check_memory()
 
 
 def load_work_page(tab,url):
+    check_memory()
+    tab.route("**/*",skip_playback)
     try:
-        tab.goto(url,wait_until="domcontentloaded",timeout=30000)
+        tab.goto(url,wait_until="domcontentloaded",timeout=60000)
     except Exception:
         state=detect_page(tab)
         if state in ("login","verification"):
@@ -268,15 +287,21 @@ def auto_read(uid,url,limit):
             if "/user/" in tab.url:
                 raise HTTPException(422,"这是作者主页，请改用具体作品链接")
             raise HTTPException(409,"作品未打开，请检查链接或在采集窗口登录")
-        items=visible_rows(tab,limit)
-        require_page(tab)
+        diagnosis={}
+        def check_work(page):
+            require_page(page)
+            if work_url(page.url)!=canonical:
+                raise HTTPException(409,"作品页面发生跳转，本次不入库")
+        items=visible_rows(tab,limit,check_page=check_work,wait_seconds=55,diagnosis=diagnosis)
         if work_url(tab.url)!=canonical:
             raise HTTPException(409,"作品页面发生跳转，本次不入库")
         if not items:
-            raise HTTPException(422,"未读到评论，请确认登录、评论可见性和作品链接")
+            raise HTTPException(422,diagnosis.get("reason","未读到可见评论"))
         return canonical,items
     except HTTPException as exc:
         if exc.status_code==428:
+            if not tab.is_closed():
+                tab.unroute("**/*",skip_playback)
             tab=None
         raise
     finally:
@@ -285,6 +310,7 @@ def auto_read(uid,url,limit):
 
 
 class AutoRequest(BaseModel):
+    expand:bool=False
     terms:str=Field("",max_length=300)
     kind:str=Field("video",pattern="^(video|keyword)$")
     text:str=Field(min_length=1,max_length=2048)
@@ -314,7 +340,7 @@ async def automate(cmd:AutoRequest,user=Depends(local),db=Depends(get_db)):
                 raise HTTPException(422,"请另建任务以更改平台或监控类型")
             city=task_city(cmd.city_filter,task.city_filter or store.city)
             if cmd.kind=="keyword":city=effective_city(url,city)
-            if find_task(db,cmd.kind,url,city,exclude=task.id):
+            if (task.target_value,task.city_filter)!=(url,city) and find_task(db,cmd.kind,url,city,exclude=task.id):
                 raise HTTPException(409,"已存在相同目标的监控任务")
             if task.total_leads and (task.target_value!=url or task.city_filter!=city):
                 raise HTTPException(409,"此任务已有线索，请新建任务以保留原目标和城市的统计")
@@ -344,60 +370,75 @@ async def automate(cmd:AutoRequest,user=Depends(local),db=Depends(get_db)):
         db.merge(radar.AutoSource(task_id=task.id,mode=cmd.mode,owner_id=user.id))
         if cmd.minutes is not None:
             db.merge(radar.SchedulePolicy(task_id=task.id,minutes=cmd.minutes))
+        option=db.get(radar.WatchPolicy,task.id) or radar.WatchPolicy(task_id=task.id,cursor=0)
+        option.expand=cmd.expand and cmd.mode=="browser" and cmd.kind=="keyword"
+        db.add(option)
         radar.set_watch(db,task.id,cmd.enabled)
         db.commit()
         return {"id":task.id,"mode":cmd.mode,"auto":cmd.enabled,"city_filter":city,
                 "search_query":search_query(url,city) if cmd.kind=="keyword" else ""}
 
-def search_comments(uid,keyword,limit,visited):
-    from urllib.parse import quote
+def search_results(uid,query):
     if preview_active():
         raise blocked("preview_active")
-    ctx=display.ensure(uid)
-    tab=ctx.new_page()
-    links={}
+    tab=display.ensure(uid).new_page()
     try:
-        load_work_page(tab,"https://www.douyin.com/search/"+quote(keyword,safe="")+"?type=video")
-        for attempt in range(15):
-            tab.wait_for_timeout(1000)
-            require_page(tab)
-            for href in tab.locator('a[href*="/video/"]:visible,a[href*="/note/"]:visible,a[href*="modal_id="]:visible').evaluate_all("nodes=>nodes.map(n=>n.href)"):
-                url=work_url(href)
-                if url:
-                    links[url]=True
-            if len(links)>=10:
-                break
-            if links and attempt>=4:
-                break
-            if links and attempt==3:
-                tab.mouse.wheel(0,760)
-        # A notice can appear after the last list read. Retain a blocked tab
-        # for the owner and never treat it as an empty result set.
-        require_page(tab)
+        load_work_page(tab,"https://www.douyin.com/search/"+quote(query,safe="")+"?type=video")
+        return wait_for_results(tab,require_page)
     except HTTPException as exc:
         if exc.status_code==428:
+            if not tab.is_closed():
+                tab.unroute("**/*",skip_playback)
             tab=None
         raise
     finally:
         if tab and not tab.is_closed():
             tab.close()
-    if not links:
-        raise HTTPException(422,"搜索页未显示可读取的作品链接。请检查实际搜索词和页面加载情况，本次未读取评论。")
-    selected=sorted(links,key=lambda x:visited.get(x,""))[:3]
+
+
+@router.post("/tasks/{task_id}/check-search")
+async def check_search(task_id:int,user=Depends(local),db=Depends(get_db)):
+    """Use the task's own search path without opening works or writing a scan."""
+    if radar.scan_lock.locked():
+        raise blocked("busy")
+    async with radar.scan_lock:
+        task=db.get(MonitorTask,task_id)
+        source=db.get(radar.AutoSource,task_id)
+        if not task or not source:
+            raise HTTPException(404,"未找到浏览器任务")
+        radar.check_owner(db,task_id,user)
+        if task.platform!="douyin" or task.task_type!="keyword" or source.mode!="browser":
+            raise HTTPException(422,"仅支持抖音浏览器关键词任务")
+        query=search_query(task.target_value,task.city_filter or db.query(StoreProfile.city).limit(1).scalar() or "")
+        await check_browser(user.id)
+        result=await screen_call(search_results,user.id,query)
+        return {"task_id":task_id,"query":query,**result.summary()}
+
+
+def search_comments(uid,keyword,limit,visited,progress=None):
+    from collections import Counter
+    result=search_results(uid,keyword)
+    if not result.links:
+        raise HTTPException(422, SEARCH_MESSAGES[result.reason])
+    links=result.links
+    from backend.operations import choose
+    selected=choose(links,visited)
     groups=[]
-    errors=0
-    for url in selected:
+    errors=Counter()
+    for index,url in enumerate(selected,1):
+        if progress:
+            progress(f"搜索找到 {len(links)} 部作品，正在读取第 {index}/{len(selected)} 部的评论，已读 {sum(map(len,groups))} 条")
         try:
             source,rows=auto_read(uid,url,limit)
             for item in rows:
                 item["source_video_url"]=source
             groups.append(sorted(rows,key=lambda x:x.get("commented_at",""),reverse=True))
         except HTTPException as exc:
-            if exc.status_code in (409,428):
+            if exc.status_code in (409,428,503):
                 raise
-            errors+=1
+            errors[exc.detail if exc.status_code==422 else "打开作品失败"]+=1
         except Exception:
-            errors+=1
+            errors["读取页面失败"]+=1
     # Round-robin so the first work cannot consume the entire budget.
     return selected,[g[i] for i in range(limit) for g in groups if i<len(g)],errors
 

@@ -6,6 +6,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse
 
+from backend.operations import maintain
 from backend.config import settings, BASE_DIR, UPLOAD_DIR, OUTPUT_DIR
 from backend.database import Base, engine, SessionLocal
 from backend.models import User, StoreProfile, MonitorTask, SocialAccount
@@ -110,13 +111,15 @@ async def lifespan(_: FastAPI):
     worker = asyncio.create_task(radar_leads_router.poll_videos())
     desktop_job = asyncio.create_task(collector.desktop_events())
     _.state.scheduler = worker
+    _.state.maintenance=asyncio.create_task(maintain(_))
     try:
         yield
     finally:
+        _.state.maintenance.cancel()
         worker.cancel()
         desktop_job.cancel()
         await asyncio.get_running_loop().run_in_executor(collector.worker,collector.shutdown)
-        await asyncio.gather(worker,desktop_job,return_exceptions=True)
+        await asyncio.gather(worker,desktop_job,_.state.maintenance,return_exceptions=True)
 
 
 app = FastAPI(
@@ -154,7 +157,7 @@ if FRONTEND_DIR.exists():
 def health_check():
     from fastapi.responses import JSONResponse
     job = getattr(app.state,"scheduler",None)
-    ok = job is not None and not job.done()
+    ok = job is not None and not job.done() and not app.state.maintenance.done()
     return JSONResponse({"status":"ok" if ok else "degraded","scheduler":"running" if ok else "stopped","app":settings.APP_NAME},status_code=200 if ok else 503)
 
 

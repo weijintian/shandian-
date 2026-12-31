@@ -15,6 +15,8 @@ from pydantic import BaseModel, Field, StrictBool
 from sqlalchemy.orm import Session
 from sqlalchemy import func
 
+from backend.operations import ScanMetric,WatchPolicy,Follow,History,visible,rotation,send_notice,webhook
+from fastapi import Request
 from backend.config import settings
 from backend.database import get_db
 from backend.models import MonitorTask, Lead, DMMessage, VideoTask, User, SocialAccount
@@ -25,7 +27,7 @@ from backend.routers.store_router import get_or_create_store
 from backend.adapters.douyin import get_adapter
 from backend.agents.intent_agent import analyze_lead_intent
 from backend.agents.reply_agent import generate_anti_ban_replies, generate_dm_auto_reply
-from backend.agents.llm_client import resolve_llm_config
+from backend.agents.llm_client import ModelError, resolve_llm_config
 
 router = APIRouter(prefix="/api", tags=["线索雷达、CRM与私信客服"])
 
@@ -109,14 +111,20 @@ def sales_alerts(user:User=Depends(get_current_user),db:Session=Depends(get_db))
     recent_ids=select(CommentStamp.lead_id).where(CommentStamp.published.between(now-timedelta(hours=1),now))
     rows=db.query(Alert).filter(Alert.created>=now-timedelta(days=7),
         or_(Alert.kind!="lead",Alert.ref.in_(recent_ids))).order_by(Alert.id.desc()).limit(50).all()
-    leads={l.id:l for l in db.query(Lead).filter(Lead.id.in_([a.ref for a in rows if a.kind=="lead"]))}
+    leads={l.id:l for l in db.query(Lead).filter(visible(user),Lead.id.in_([a.ref for a in rows if a.kind in ("lead","follow","claim")]))}
     stamps={s.lead_id:s.published for s in db.query(CommentStamp).filter(CommentStamp.lead_id.in_(leads))}
     tasks={t.id:t.target_value for t in db.query(MonitorTask).filter(MonitorTask.id.in_([a.ref for a in rows if a.kind!="lead"]))}
     holds={w.task_id:w.result for w in db.query(VideoWatch).filter(
         VideoWatch.next_run==datetime.max, VideoWatch.task_id.in_(tasks))}
     result=[]
     for a in rows:
-        if a.kind=="lead":
+        if a.kind in ("follow","claim"):
+            l=leads.get(a.ref)
+            if not l or l.status in ("invalid","won"):continue
+            if a.kind=="claim" and (l.assigned_to_id or l.status!="pending" or a.created<now-timedelta(minutes=55)):continue
+            title=("到期跟进" if a.kind=="follow" else "待认领")+" · "+l.author_name
+            detail="请查看客户记录，确认后跟进"
+        elif a.kind=="lead":
             l=leads.get(a.ref)
             if not l or l.status in ("invalid","won"):continue
             stamp=stamps.get(a.ref)
@@ -127,22 +135,26 @@ def sales_alerts(user:User=Depends(get_current_user),db:Session=Depends(get_db))
             detail="评论于 "+(stamp+timedelta(hours=8)).strftime("%m-%d %H:%M")+" · "+l.content[:100]
         else:
             if a.ref not in tasks:continue
-            title="采集已暂停" if a.kind=="hold" else "采集失败"
+            title={"hold":"采集已暂停","stale":"连续三轮无近一小时评论"}.get(a.kind,"采集失败")
             detail=str(tasks[a.ref])[:64]+" · "+(holds.get(a.ref,"请检查任务状态") if a.kind=="hold" else "请检查运行记录")
         result.append(dict(id=a.id,kind=a.kind,ref=a.ref,title=title,detail=detail,time=a.created.isoformat()+"Z"))
     return result
 
 @router.get("/sales/customer/{lead_id}")
 def customer(lead_id:int,user:User=Depends(get_current_user),db:Session=Depends(get_db)):
-    lead=db.get(Lead,lead_id)
+    lead=db.query(Lead).filter(Lead.id==lead_id,visible(user)).first()
     if not lead:raise HTTPException(404,"客户不存在")
-    group=related(db,lead)
+    group=related(db,lead).filter(visible(user))
     history=db.query(StageChange).filter(StageChange.lead_id.in_(group.with_entities(Lead.id).statement)).order_by(StageChange.id.desc()).limit(20)
-    return dict(count=group.count(),changes=[dict(stage=x.stage,actor=x.actor,time=x.created.isoformat()+"Z") for x in history],
+    follow=db.query(Follow).filter(Follow.lead_id.in_(group.with_entities(Lead.id).statement)).first()
+    return dict(due=follow.due.isoformat()+"Z" if follow and follow.due else None,
+        cents=follow.cents if follow else None,count=group.count(),changes=[dict(stage=x.stage,actor=x.actor,time=x.created.isoformat()+"Z") for x in history],
         comments=[dict(content=l.content[:500],url=l.source_video_url,time=l.created_at.isoformat()+"Z") for l in group.order_by(Lead.id.desc()).limit(20)])
 
 
 def record_scan(db,tid,outcome,message):
+    if outcome=="ok":
+        db.query(Alert).filter(Alert.ref==tid,Alert.kind.in_(("hold","error"))).delete(synchronize_session=False)
     if outcome in ("hold","error"):
         last=db.query(ScanLog).filter_by(task_id=tid).order_by(ScanLog.id.desc()).first()
         if not last or last.outcome!=outcome or not db.query(Alert.id).filter(Alert.kind==outcome,Alert.ref==tid,Alert.created>=datetime.utcnow()-timedelta(minutes=30)).first():
@@ -208,7 +220,7 @@ class RecentBatch(Base):
 
 
 @router.get("/radar/tasks/{task_id}/comments")
-def latest_comments(task_id:int,user:User=Depends(get_current_user),db:Session=Depends(get_db)):
+def latest_comments(task_id:int,user:User=Depends(require_admin),db:Session=Depends(get_db)):
     batch=db.get(RecentBatch,task_id)
     if not batch or batch.captured<datetime.utcnow()-timedelta(hours=24):
         return {"items":[]}
@@ -271,6 +283,7 @@ class TakeoverRequest(BaseModel):
 
 scan_lock = asyncio.Lock()
 manual_scans = set()
+scan_progress = {}
 _scheduler_wakeup = None
 POLL_SECONDS = 20
 TEMPORARY_STATES = {"busy", "preview_active", "checking"}
@@ -331,7 +344,7 @@ def dashboard_stats(
     store = get_or_create_store(db)
     llm_cfg = resolve_llm_config(store)
 
-    customers=one_per_customer(db.query(Lead)).with_entities(Lead.id).statement
+    customers=one_per_customer(db.query(Lead).filter(visible(_))).with_entities(Lead.id).statement
     total_leads = db.query(func.count(Lead.id)).filter(Lead.id.in_(customers)).scalar() or 0
     a_leads = db.query(func.count(Lead.id)).filter(Lead.id.in_(customers)).filter(Lead.intent_level == "A").scalar() or 0
     b_leads = db.query(func.count(Lead.id)).filter(Lead.id.in_(customers)).filter(Lead.intent_level == "B").scalar() or 0
@@ -341,7 +354,7 @@ def dashboard_stats(
     visited = db.query(func.count(Lead.id)).filter(Lead.id.in_(customers)).filter(Lead.status == "visited").scalar() or 0
     total_videos = db.query(func.count(VideoTask.id)).scalar() or 0
     active_tasks = db.query(func.count(VideoWatch.task_id)).filter(VideoWatch.next_run!=datetime.max).scalar() or 0
-    dm_count = db.query(func.count(DMMessage.id)).filter(DMMessage.direction == "inbound").scalar() or 0
+    dm_count = db.query(func.count(DMMessage.id)).filter(DMMessage.direction == "inbound",DMMessage.user_id!="sim_user").scalar() or 0
     online_accounts = db.query(func.count(SocialAccount.id)).filter(SocialAccount.status == "online").scalar() or 0
 
     # Match the customer-level totals. Count each tag once per customer.
@@ -369,7 +382,7 @@ def dashboard_stats(
     # 最新高意向线索 Top 5
     hot_leads = (
         db.query(Lead,CommentStamp.published).join(CommentStamp,CommentStamp.lead_id==Lead.id)
-        .filter(Lead.intent_level.in_(["A","B"]),Lead.status=="pending",
+        .filter(visible(_),Lead.intent_level.in_(["A","B"]),Lead.status=="pending",
                 CommentStamp.published>=datetime.utcnow()-timedelta(hours=1))
         .order_by(CommentStamp.published.desc(),Lead.intent_score.desc(),Lead.id.desc())
         .limit(5)
@@ -446,6 +459,7 @@ def list_monitor_tasks(
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
+    options={o.task_id:o for o in db.query(WatchPolicy)}
     tasks = db.query(MonitorTask).order_by(MonitorTask.id.desc()).all()
     policies = {r.task_id:r.minutes for r in db.query(SchedulePolicy)}
     rules = {r.task_id:r.terms for r in db.query(CommentRule)}
@@ -460,11 +474,13 @@ def list_monitor_tasks(
         watch, source, last = watches.get(tid), sources.get(tid), latest.get(tid)
         enabled = bool(watch and watch.next_run != datetime.max)
         owner = source.owner_id if source else None
-        can_manage = not source or (user.role == "admin" and user.id == owner)
+        can_manage = user.role=="admin" and (not source or user.id==owner)
         state = task_state(task, source, watch, last)
         rows.append({
             "auto": enabled,
+            "expand":bool(options.get(tid) and options[tid].expand),
             "state": state,
+            "progress": scan_progress.get(tid,"") if state=="scanning" else "",
             "block_reason": block_reason(watch.result) if state=="verification" else "",
             "owner_id": owner,
             "owner_name": owners.get(owner, "已停用管理员" if source else ""),
@@ -495,7 +511,7 @@ def list_monitor_tasks(
 @router.post("/radar/tasks")
 async def create_monitor_task(
     req: CreateMonitorTaskRequest,
-    _: User = Depends(get_current_user),
+    _: User = Depends(require_admin),
     db: Session = Depends(get_db),
 ):
     if req.platform != "douyin":
@@ -567,7 +583,7 @@ async def take_over_task(
 @router.delete("/radar/tasks/{task_id}")
 async def delete_monitor_task(
     task_id: int,
-    _: User = Depends(get_current_user),
+    _: User = Depends(require_admin),
     db: Session = Depends(get_db),
 ):
     async with scan_lock:
@@ -576,7 +592,7 @@ async def delete_monitor_task(
             raise HTTPException(404, "任务不存在")
         check_owner(db,task_id,_)
         set_watch(db,task_id,False)
-        for table in (SchedulePolicy, ScanLog, RecentBatch, CommentRule, SearchWork, AutoSource):
+        for table in (WatchPolicy,ScanMetric,SchedulePolicy, ScanLog, RecentBatch, CommentRule, SearchWork, AutoSource):
             db.query(table).filter_by(task_id=task_id).delete()
         db.delete(task)
         db.commit()
@@ -590,6 +606,8 @@ async def run_monitor_task(
     _: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
+    if task_id in scan_progress or task_id in manual_scans:
+        raise HTTPException(409,"该任务正在扫描，请等待本次结果")
     async with scan_lock:
         if not db.get(MonitorTask,task_id):
             raise HTTPException(404, "任务不存在")
@@ -606,9 +624,9 @@ async def run_monitor_task(
             hold = error.status_code == 428
             record_scan(db,task_id,"hold" if hold else "error",str(error.detail))
             row=db.get(VideoWatch,task_id)
-            if row or hold:
+            if row or hold or db.get(AutoSource,task_id):
                 if not row:
-                    row=VideoWatch(task_id=task_id)
+                    row=VideoWatch(task_id=task_id,next_run=datetime.max)
                     db.add(row)
                 row.result=str(error.detail)[:240]
                 if hold:
@@ -631,12 +649,23 @@ async def run_monitor_task(
 
 
 def check_owner(db,task_id,user):
+    if user.role!="admin":raise HTTPException(403,"仅管理员可操作采集任务")
     config=db.get(AutoSource,task_id)
     if config and (config.owner_id!=user.id or user.role!="admin"):
         raise HTTPException(403,"仅当前负责人可操作此任务，其他管理员可先确认接管")
 
 
 async def scan_video(task_id,limit,db,*,scheduled=False):
+    def progress(message):
+        scan_progress[task_id]=message
+    progress("正在检查采集来源和账号状态")
+    try:
+        return await _scan_video(task_id,limit,db,scheduled,progress)
+    finally:
+        scan_progress.pop(task_id,None)
+
+
+async def _scan_video(task_id,limit,db,scheduled,progress):
     task = db.query(MonitorTask).filter(MonitorTask.id == task_id).first()
     if not task:
         raise HTTPException(status_code=404, detail="监控任务不存在")
@@ -651,7 +680,9 @@ async def scan_video(task_id,limit,db,*,scheduled=False):
     if not collector_url and task.task_type!="video" and not (config and task.task_type=="keyword"):
         raise HTTPException(422,"关键词和账号监控需要配置采集节点，请先用指定视频链接")
     searched=[]
-    errors=0
+    option=db.get(WatchPolicy,task_id)
+    query=search_query(task.target_value,task.city_filter or store.city) if task.task_type=="keyword" else ""
+    errors=Counter()
     source=task.target_value if task.task_type=="video" else ""
     if config and config.mode=="api" and not collector_url:
         raise HTTPException(422,"授权采集服务未配置，未切换其他来源")
@@ -665,10 +696,18 @@ async def scan_video(task_id,limit,db,*,scheduled=False):
             await collector.check_browser(config.owner_id,scheduled=scheduled)
             collector_url=""
             if task.task_type=="keyword":
-                visited={w.url:w.checked.isoformat() for w in db.query(SearchWork).filter_by(task_id=task_id)}
+                progress("正在等待搜索页显示作品链接")
+                query=rotation(query,option)
+                cutoff=datetime.utcnow()-timedelta(days=3)
+                visited=History((w.url,w.checked.isoformat()) for w in db.query(SearchWork).filter(
+                    SearchWork.task_id==task_id,SearchWork.checked>=cutoff).order_by(SearchWork.checked.desc()).limit(120))
+                hot=set(url for url, in db.query(Lead.source_video_url).filter(
+                    Lead.source_video_url.in_(list(visited)),Lead.intent_level=="A",Lead.created_at>=cutoff))
+                visited.featured=sorted(hot,key=visited.get)
                 searched,raw_items,errors=await asyncio.get_running_loop().run_in_executor(
-                    collector.worker,collector.search_comments,config.owner_id,search_query(task.target_value,task.city_filter or store.city),limit,visited)
+                    collector.worker,collector.search_comments,config.owner_id,query,limit,visited,progress)
             else:
+                progress("正在打开作品并读取评论")
                 source,raw_items=await asyncio.get_running_loop().run_in_executor(
                     collector.worker,collector.auto_read,config.owner_id,task.target_value,limit)
                 config.resolved=source
@@ -681,6 +720,7 @@ async def scan_video(task_id,limit,db,*,scheduled=False):
         raise
     except Exception:
         raise HTTPException(502,"采集失败，请检查视频链接、内置浏览器或采集服务，亦可手动导入")
+    detail="、".join(f"{reason} {n} 部" for reason,n in errors.items()) if errors else ""
     if task.task_type=="keyword":
         from backend.routers.collector import work_url
         for item in raw_items:
@@ -694,13 +734,16 @@ async def scan_video(task_id,limit,db,*,scheduled=False):
             db.merge(SearchWork(task_id=task_id,url=url,checked=datetime.utcnow()))
         if not raw_items and searched:
             db.commit()
-            raise HTTPException(422,"已找到作品，但未读取到可见评论。下轮将轮换检查")
+            raise HTTPException(422,f"已检查 {len(searched)} 部作品，{detail or '未读取到可见评论'}。下轮将轮换检查")
     if not collector_url and not raw_items:
         raise HTTPException(422,"未读取到公开评论，可能暂无评论、需要登录或页面已变更，请使用授权采集或手动导入")
 
     rule=db.get(CommentRule,task_id)
     terms=rule.terms if rule else ""
     total=len(raw_items)
+    lower=datetime.utcnow()-timedelta(hours=1)
+    fresh=sum((comment_time(i.get("commented_at") or i.get("create_time")) or datetime.min)>=lower for i in raw_items)
+    progress(f"读取 {total} 条，正在筛选和去重")
     if raw_items:
         preview=[]
         for item in raw_items[:60]:
@@ -715,16 +758,45 @@ async def scan_video(task_id,limit,db,*,scheduled=False):
         raw_items=[item for item in raw_items if match_terms(str(item.get("content") or ""),terms)]
     raw_items.sort(key=lambda x:comment_time(x.get("commented_at") or x.get("create_time")) or datetime.min,reverse=True)
     summary=f"读取 {total} 条，"+(f"命中 {len(raw_items)} 条，" if terms else "")
-    created_count,high_intent_count=await save_comments(db,store,raw_items[:limit],
-        source,task.platform,collector_url)
+    stats=dict(read=total,matched=len(raw_items),works=len(searched),unread=sum(errors.values()) if errors else 0)
+    created_count,high_intent_count=await save_comments(db,store,raw_items,
+        source,task.platform,collector_url,max_new=limit,stats=stats,progress=progress)
+    if stats["duplicates"]:
+        summary+=f"跳过重复 {stats['duplicates']} 条，"
+    if stats["invalid"]:
+        summary+=f"忽略空内容 {stats['invalid']} 条，"
+    if stats["overflow"]:
+        summary+=f"超出本次上限 {stats['overflow']} 条，"
+    if created_count:
+        summary+=f"模型判级 {created_count-stats['local_intent']} 条，"
+        if stats["local_intent"]:
+            summary+=f"本地规则 {stats['local_intent']} 条，"
+        if stats["drafted"]:
+            summary+=f"{stats['drafted']} 条有回复草稿，"
+        if stats["local_reply"]:
+            summary+=f"其中本地模板 {stats['local_reply']} 条，"
+    if task.task_type=="keyword":
+        summary=f"检查 {len(searched)} 部"+(f"（{detail}）" if detail else "")+" · "+summary
     task.last_run_at = datetime.utcnow()
     task.total_leads = (task.total_leads or 0) + created_count
+    if option and option.expand:option.cursor+=1
+    db.add(ScanMetric(task_id=task_id,read=total,fresh=fresh,added=created_count,high=high_intent_count,
+                      duplicates=stats["duplicates"],query=query))
+    summary+=f"近1小时 {fresh} 条，"
+    if total and not fresh:
+        previous=db.query(ScanMetric).filter_by(task_id=task_id).order_by(ScanMetric.id.desc()).limit(2).all()
+        if len(previous)==2 and all(not m.fresh for m in previous):
+            if not db.query(Alert).filter(Alert.kind=="stale",Alert.ref==task_id,Alert.created>=datetime.utcnow()-timedelta(hours=3)).first():
+                db.add(Alert(kind="stale",ref=task_id))
+    elif fresh:
+        db.query(Alert).filter_by(kind="stale",ref=task_id).delete()
     db.commit()
 
     return {
         "ok": True,
         "collected": created_count,
-        "summary": (f"检查 {len(searched)} 部，未读到 {errors} 部 · " if task.task_type=="keyword" else "")+summary,
+        "summary": summary,
+        "stats": stats,
         "high_intent": high_intent_count,
         "mode": "授权采集服务" if collector_url else ("登录浏览器" if config else "公开评论"),
     }
@@ -779,20 +851,21 @@ async def batch_import_leads(
 
 @router.get("/leads/export")
 def export_leads_csv(
-    _: User = Depends(get_current_user),
+    _: User = Depends(require_admin),
     db: Session = Depends(get_db),
 ):
-    leads = db.query(Lead).order_by(Lead.intent_score.desc(), Lead.id.desc()).all()
+    leads = db.query(Lead).filter(visible(_)).order_by(Lead.intent_score.desc(), Lead.id.desc()).all()
     buf = io.StringIO()
     buf.write("\ufeff")  # UTF-8 BOM for Excel
     writer = csv.writer(buf)
     writer.writerow(["ID", "平台", "意向等级", "意向分", "用户昵称", "评论内容", "场景标签", "AI分析理由", "跟进状态", "推荐话术", "备注", "创建时间"])
     for l in leads:
-        writer.writerow([
+        values=[
             l.id, l.platform, l.intent_level, l.intent_score, l.author_name,
             l.content, l.scene_tags, l.ai_reason, l.status, l.selected_reply,
             l.follow_up_notes, l.created_at.strftime("%Y-%m-%d %H:%M") if l.created_at else "",
-        ])
+        ]
+        writer.writerow(["'"+v if isinstance(v,str) and v.lstrip().startswith(("=","+","-","@")) else v for v in values])
     buf.seek(0)
     return StreamingResponse(
         iter([buf.getvalue()]),
@@ -815,7 +888,7 @@ def list_leads(
     _: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    query = db.query(Lead)
+    query = db.query(Lead).filter(visible(_))
     if platform and platform != "all":
         query = query.filter(Lead.platform == platform)
     if search_task:
@@ -889,19 +962,32 @@ def update_lead(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    lead = db.query(Lead).filter(Lead.id == lead_id).first()
+    lead = db.query(Lead).filter(Lead.id == lead_id,visible(current_user)).first()
     if not lead:
         raise HTTPException(status_code=404, detail="线索不存在")
     data = req.model_dump(exclude_unset=True)
+    if current_user.role!="admin":
+        if "assigned_to_id" in data:raise HTTPException(403,"仅管理员可以转交客户")
+        if lead.assigned_to_id!=current_user.id:raise HTTPException(409,"请先认领客户，已由其他人跟进的客户无法修改")
+    if "assigned_to_id" in data and data["assigned_to_id"] is not None:
+        recipient=db.get(User,data["assigned_to_id"])
+        if not recipient or not recipient.is_active:raise HTTPException(422,"接收人不存在或已停用")
     if "status" in data and data["status"] not in STAGES:
         raise HTTPException(422,"未知跟进阶段")
+    if "assigned_to_id" in data and current_user.role!="admin":
+        raise HTTPException(403,"仅管理员可转交")
     if "selected_reply" in data:
         lead.selected_reply=data.pop("selected_reply")
     if "status" in data and data["status"]!=lead.status:
         db.add(StageChange(lead_id=lead.id,actor=current_user.display_name,stage=data["status"]))
         if not lead.assigned_to_id and data["status"] not in ("pending","invalid"):
             data["assigned_to_id"]=current_user.id
-    if data:related(db,lead).update(data,synchronize_session="fetch")
+    if data:
+        target=related(db,lead)
+        if current_user.role!="admin":target=target.filter(Lead.assigned_to_id==current_user.id)
+        if not target.update(data,synchronize_session="fetch"):raise HTTPException(409,"跟进人已变化，请刷新")
+    if data.get("status") in ("won","invalid"):
+        db.query(Follow).filter(Follow.lead_id.in_(related(db,lead).with_entities(Lead.id).statement)).update({"due":None,"reminded":True},synchronize_session=False)
     db.commit()
     return {"ok": True}
 
@@ -912,14 +998,64 @@ def claim_lead(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    lead = db.query(Lead).filter(Lead.id == lead_id).first()
+    lead = db.query(Lead).filter(Lead.id == lead_id,visible(current_user)).first()
     if not lead:
         raise HTTPException(status_code=404, detail="线索不存在")
     if lead.assigned_to_id and lead.assigned_to_id!=current_user.id:
         raise HTTPException(409,"已有同事跟进")
-    related(db,lead).update({"assigned_to_id":current_user.id},synchronize_session="fetch")
+    count=related(db,lead).filter(or_(Lead.assigned_to_id.is_(None),Lead.assigned_to_id==current_user.id)).update(
+        {"assigned_to_id":current_user.id},synchronize_session="fetch")
+    if not count or count!=related(db,lead).count():
+        db.rollback()
+        raise HTTPException(409,"已有同事跟进，请刷新客户列表")
     db.commit()
     return {"ok": True, "assignee_name": current_user.display_name}
+
+
+reviewing=set()
+
+
+@router.post("/leads/{lead_id}/retry-intent")
+async def retry_intent(lead_id:int,_:User=Depends(require_admin),db:Session=Depends(get_db)):
+    """Review only pending rule-based decisions. Never replace edited sales data."""
+    lead=db.get(Lead,lead_id)
+    if not lead:
+        raise HTTPException(404,"线索不存在")
+    if lead_id in reviewing:
+        raise HTTPException(409,"这条线索正在复核")
+    if lead.status!="pending" or not (lead.ai_reason or "").startswith("本地规则 · "):
+        raise HTTPException(409,"仅可复核由本地规则判级的待跟进线索")
+    reviewing.add(lead_id)
+    try:
+        store=get_or_create_store(db)
+        previous=lead.intent_level
+        snapshot=(lead.ai_reason,lead.content,lead.status,lead.selected_reply,lead.suggested_replies_json)
+        analysis=await analyze_lead_intent(content=lead.content,video_title=lead.source_video_title,
+                                           store=store,strict=True)
+        replies=[]
+        if analysis["intent_level"] in ("A","B") and not lead.selected_reply and lead.suggested_replies_json in (None,"","[]"):
+            replies=await generate_anti_ban_replies(comment=lead.content,scene_tags=analysis["scene_tags"],
+                                                     store=store,strict=True)
+        db.refresh(lead)
+        if snapshot!=(lead.ai_reason,lead.content,lead.status,lead.selected_reply,lead.suggested_replies_json):
+            raise HTTPException(409,"线索已更新，请刷新查看")
+        for field in ("intent_level","intent_score","scene_tags","extracted_needs","ai_reason"):
+            setattr(lead,field,analysis[field])
+        if replies:
+            lead.suggested_replies_json=json.dumps(replies,ensure_ascii=False)
+            lead.selected_reply=replies[0]["text"]
+        if lead.intent_level=="A" and previous!="A":
+            stamp=db.get(CommentStamp,lead.id)
+            lead._published=stamp.published if stamp else None
+            notify_sales(None,db.connection(),lead)
+        elif lead.intent_level!="A" and previous=="A":
+            db.query(Alert).filter_by(kind="lead",ref=lead_id).delete()
+        db.commit()
+        return {"intent_level":lead.intent_level,"intent_score":lead.intent_score,"drafts":len(replies)}
+    except ModelError as exc:
+        raise HTTPException(exc.status_code,f"复核未完成，原判级已保留。{exc}") from None
+    finally:
+        reviewing.discard(lead_id)
 
 
 @router.post("/leads/{lead_id}/regenerate-replies")
@@ -928,7 +1064,7 @@ async def regenerate_replies(
     _: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    lead = db.query(Lead).filter(Lead.id == lead_id).first()
+    lead = db.query(Lead).filter(Lead.id == lead_id,visible(_)).first()
     if not lead:
         raise HTTPException(status_code=404, detail="线索不存在")
     store = get_or_create_store(db)
@@ -947,7 +1083,7 @@ async def regenerate_replies(
 
 @router.get("/dm/history")
 def list_dm_history(
-    _: User = Depends(get_current_user),
+    _: User = Depends(require_admin),
     db: Session = Depends(get_db),
 ):
     msgs = db.query(DMMessage).order_by(DMMessage.id.desc()).limit(60).all()
@@ -968,7 +1104,7 @@ def list_dm_history(
 @router.post("/dm/simulate")
 async def simulate_dm_reply(
     req: DMSimulateRequest,
-    _: User = Depends(get_current_user),
+    _: User = Depends(require_admin),
     db: Session = Depends(get_db),
 ):
     store = get_or_create_store(db)
@@ -999,7 +1135,7 @@ async def simulate_dm_reply(
         db.add(
             Lead(
                 platform="douyin",
-                source_type="dm",
+                source_type="demo",
                 source_video_title="抖音企业号私信咨询",
                 author_name=req.user_name,
                 content=req.message.strip(),
@@ -1167,6 +1303,7 @@ async def _poll_videos(wake):
         try:
             with SessionLocal() as db:
                 db.query(Alert).filter(Alert.created<datetime.utcnow()-timedelta(days=7)).delete()
+                db.query(ScanMetric).filter(ScanMetric.at<datetime.utcnow()-timedelta(days=30)).delete()
                 db.query(ScanLog).filter(ScanLog.ended<datetime.utcnow()-timedelta(days=7)).delete()
                 db.commit()
                 if db.query(RecentBatch).filter(RecentBatch.captured<datetime.utcnow()-timedelta(hours=24)).delete():
@@ -1223,7 +1360,10 @@ async def _poll_videos(wake):
         await _wait_for_work(wake)
 
 
-async def save_comments(db,store,raw_items,source,platform,collector_url):
+async def save_comments(db,store,raw_items,source,platform,collector_url,*,max_new=None,stats=None,progress=None):
+    if stats is None:
+        stats={}
+    stats.update(duplicates=0,invalid=0,overflow=0,local_intent=0,local_reply=0,drafted=0)
     created_count = 0
     high_intent_count = 0
 
@@ -1235,21 +1375,31 @@ async def save_comments(db,store,raw_items,source,platform,collector_url):
         uid=str(item.get("author_id") or "")[:128]
         url=source or str(item.get("source_video_url") or "")[:512]
         key=(uid or author_name,url,content)
-        if not content or key in seen:
+        if not content:
+            stats["invalid"]+=1
+            continue
+        if key in seen:
+            stats["duplicates"]+=1
             continue
         seen.add(key)
         identity=Lead.author_id==uid if uid else Lead.author_name==author_name
         published=comment_time(item.get("commented_at") or item.get("create_time"))
         existing=db.query(Lead.id).filter(Lead.platform==platform,identity,Lead.source_video_url==url,Lead.content==content).first()
         if existing:
+            stats["duplicates"]+=1
             if published and not db.get(CommentStamp,existing.id):
                 db.add(CommentStamp(lead_id=existing.id,published=published))
             continue
 
+        if max_new is not None and len(pending)>=max_new:
+            stats["overflow"]+=1
+            continue
         pending.append((item, content, author_name, uid, url, published))
 
     # Wait for all remote calls before flushing any new rows. SQLite must
     # remain available for sales notes while background scans are in flight.
+    if progress and pending:
+        progress(f"去重后 {len(pending)} 条待处理，正在分析意向并生成回复草稿")
     limit=asyncio.Semaphore(3)
     async def analyze(entry):
         item, content, author_name, *_ = entry
@@ -1263,7 +1413,13 @@ async def save_comments(db,store,raw_items,source,platform,collector_url):
             return analysis, replies
 
     results=await asyncio.gather(*(analyze(entry) for entry in pending))
+    if progress:
+        progress("正在保存本次结果")
     for entry, (analysis, replies) in zip(pending,results):
+        stats["local_intent"]+=int(analysis["ai_reason"].startswith("本地规则 · "))
+        if replies:
+            stats["drafted"]+=1
+            stats["local_reply"]+=int(replies[0].get("style","").startswith("本地模板 · "))
         item, content, author_name, uid, url, published=entry
         if analysis["intent_level"] in ("A","B"):
             high_intent_count+=1
@@ -1288,3 +1444,93 @@ async def save_comments(db,store,raw_items,source,platform,collector_url):
         created_count += 1
 
     return created_count,high_intent_count
+
+class FollowRequest(BaseModel):
+    due:Optional[str]=None
+    cents:Optional[int]=Field(None,ge=0,le=1000000000)
+
+
+@router.post("/sales/customer/{lead_id}/plan")
+def plan(lead_id:int,req:FollowRequest,user:User=Depends(get_current_user),db:Session=Depends(get_db)):
+    from datetime import timezone
+    lead=db.query(Lead).filter(Lead.id==lead_id,visible(user)).first()
+    if not lead:raise HTTPException(404,"未找到可跟进客户")
+    if user.role!="admin" and lead.assigned_to_id!=user.id:
+        raise HTTPException(409,"请先认领客户")
+    due=None
+    if req.due:
+        try:
+            dt=datetime.fromisoformat(req.due.replace("Z","+00:00"))
+            if not dt.tzinfo:raise ValueError
+            due=dt.astimezone(timezone.utc).replace(tzinfo=None)
+        except (ValueError,OverflowError):
+            raise HTTPException(422,"时间格式不正确")
+        if due<=datetime.utcnow() or lead.status in ("won","invalid"):
+            raise HTTPException(422,"请选择未来的跟进时间，已成交或无效客户无需设置")
+    if req.cents is not None and lead.status!="won":
+        raise HTTPException(422,"标记已成交后才可记录金额")
+    ids=related(db,lead).filter(visible(user)).with_entities(Lead.id).statement
+    anchor=db.query(func.min(Lead.id)).filter(Lead.id.in_(ids)).scalar()
+    db.query(Alert).filter(Alert.kind=="follow",Alert.ref.in_(ids)).delete(synchronize_session=False)
+    db.merge(Follow(lead_id=anchor,due=due,cents=req.cents,reminded=False))
+    db.commit()
+    return {"ok":True}
+
+
+@router.get("/operations")
+def operations(request:Request,user:User=Depends(get_current_user),db:Session=Depends(get_db)):
+    now=datetime.utcnow()
+    start=(now+timedelta(hours=8)).replace(hour=0,minute=0,second=0,microsecond=0)-timedelta(hours=8)
+    counts=db.query(func.sum(ScanMetric.read),func.sum(ScanMetric.fresh),
+        func.sum(ScanMetric.added),func.sum(ScanMetric.duplicates)).filter(ScanMetric.at>=start).one()
+    latest=db.query(func.max(ScanLog.ended)).filter_by(outcome="ok").scalar()
+    watches=db.query(VideoWatch).filter(VideoWatch.next_run!=datetime.max).all()
+    overdue=sum(1 for w in watches if w.next_run<now-timedelta(minutes=10))
+    amount=db.query(func.sum(Follow.cents)).join(Lead,Lead.id==Follow.lead_id).filter(visible(user),Lead.status=="won").scalar()
+    return dict(active=len(watches),overdue=overdue,last=latest.isoformat()+"Z" if latest else None,
+        read=counts[0] or 0,fresh=counts[1] or 0,added=counts[2] or 0,duplicates=counts[3] or 0,
+        pool=db.query(SearchWork.url).filter(SearchWork.checked>=now-timedelta(days=3)).distinct().count(),
+        cents=amount or 0,backup=getattr(request.app.state,"backup","未检查"),
+        delivery=getattr(request.app.state,"delivery","未配置"),
+        scheduler=bool(_scheduler_wakeup is not None))
+
+
+class Delivery(Base):
+    __tablename__="notice_delivery"
+    alert_id=Column(Integer,primary_key=True)
+    attempts=Column(Integer,default=0)
+    sent=Column(DateTime)
+
+
+async def notice_pass(app):
+    now=datetime.utcnow()
+    with SessionLocal() as db:
+        for row in db.query(Follow).filter(Follow.due<=now,Follow.reminded==False).limit(100):
+            db.add(Alert(kind="follow",ref=row.lead_id))
+            row.reminded=True
+        pending=db.query(Alert).join(Lead,Alert.ref==Lead.id).join(CommentStamp,CommentStamp.lead_id==Lead.id).filter(
+            Alert.kind=="lead",Alert.created.between(now-timedelta(hours=1),now-timedelta(minutes=5)),
+            CommentStamp.published>=now-timedelta(hours=1),Lead.status=="pending",Lead.assigned_to_id.is_(None))
+        for row in pending:
+            if not db.query(Alert).filter(Alert.ref==row.ref,Alert.kind=="claim",Alert.created>=row.created).first():
+                db.add(Alert(kind="claim",ref=row.ref))
+        db.commit()
+        if not webhook():return
+        available=sales_alerts(user=User(role="admin"),db=db)
+        todo=[]
+        for item in available:
+            if item["time"]<(now-timedelta(minutes=10)).isoformat()+"Z":continue
+            row=db.get(Delivery,item["id"])
+            if not row or (not row.sent and row.attempts<3):todo.append(item)
+        if not todo:return
+    labels={"follow":"到期跟进","claim":"待认领","lead":"高意向咨询","error":"采集异常","hold":"采集暂停","stale":"评论时效异常"}
+    counts=Counter(labels.get(x["kind"],"工作台提醒") for x in todo)
+    sent=await send_notice("声浪获客 · "+"，".join(f"{k} {v} 条" for k,v in counts.items())+"。请登录工作台查看。")
+    app.state.delivery="发送成功" if sent else "发送失败，请检查配置"
+    with SessionLocal() as db:
+        for item in todo:
+            r=db.get(Delivery,item["id"]) or Delivery(alert_id=item["id"],attempts=0)
+            r.attempts+=1
+            if sent:r.sent=datetime.utcnow()
+            db.add(r)
+        db.commit()

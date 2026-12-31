@@ -106,7 +106,9 @@ async def analyze_lead_intent(
         "A级80到100分表示明确询价、问地址、预约、咨询档期或下单。"
         "B级50到79分表示了解服务或寻求推荐。"
         "C级0到49分表示闲聊、推广、拒绝、无关内容。"
-        "只输出JSON对象，intent_score必须是整数且分数与等级一致。"
+        "仅评价价格、陈述经历且没有咨询意向按C级处理。"
+        "只输出JSON对象，intent_score必须是整数且分数与等级一致。scene_tags是字符串数组，"
+        "extracted_needs必须是字符串，没有需求时填空字符串，reason必须是非空字符串。"
         '{"intent_level":"A或B或C","intent_score":85,"scene_tags":["场景标签"],'
         '"extracted_needs":"提炼时间、人数和预算等已知需求，没有则为空字符串","reason":"简短判断依据"}'
     )
@@ -117,6 +119,15 @@ async def analyze_lead_intent(
         return result
     if strict:
         raise ModelError("模型未返回有效的意向等级、分数、场景和判断依据")
+    # Retry only a nonempty, malformed business response. Network, quota and
+    # credential failures are not retried. The strict diagnostic never falls back.
+    if raw:
+        corrected = await chat_completion(
+            system + "请严格按上述字段和类型返回，先核对等级与分数区间，再输出 JSON。",
+            user, store=store, temperature=0, expect_json=True, strict=False)
+        result = _parse_intent(corrected)
+        if result:
+            return result
     local = _rule_based_intent(content, industry)
     local["ai_reason"] = "本地规则 · " + local["ai_reason"]
     return local

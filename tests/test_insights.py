@@ -123,6 +123,5 @@ def test_legacy_demo_flag_without_private_identifiers(workspace):
     db, client = workspace
     db.add(lead("dy_example", "A", source="https://www.douyin.com/video/74500000000000001"))
     db.commit()
-    preview = client.get("/api/insights").json()["stages"][0]["items"][0]
-    assert preview["demo"]
-    assert "author_id" not in preview and "source_video_url" not in preview
+    assert client.get("/api/insights").json()["summary"]["customers"]==0
+    assert client.get("/api/leads").json()==[]

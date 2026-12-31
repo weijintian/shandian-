@@ -4,6 +4,7 @@ from fastapi import APIRouter, Depends
 from sqlalchemy import and_, case, func, or_, select, union_all
 from sqlalchemy.orm import Session
 
+from backend.operations import visible
 from backend.auth import get_current_user
 from backend.database import get_db
 from backend.models import Lead, MonitorTask, User
@@ -22,7 +23,7 @@ def _empty():
     return dict.fromkeys(METRICS, 0)
 
 
-def _by_task(db):
+def _by_task(db,user):
     """Count distinct customers within each task's *own* source videos.
 
     A lead has a video URL, not a unique acquisition task. One video may match
@@ -59,7 +60,7 @@ def _by_task(db):
         sources.c.task_id, Lead.intent_level, Lead.status, rank.label("pos"),
     ).select_from(sources).join(Lead, and_(
         Lead.source_video_url == sources.c.url, Lead.platform == sources.c.platform,
-    )).where(sources.c.url != "").subquery()
+    )).where(sources.c.url != "",visible(user)).subquery()
 
     def tally(condition):
         return func.count().filter(condition)
@@ -85,7 +86,7 @@ def _by_task(db):
 
 @router.get("")
 def insights(_: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    customers = one_per_customer(db.query(Lead)).with_entities(Lead.id).statement
+    customers = one_per_customer(db.query(Lead).filter(visible(_))).with_entities(Lead.id).statement
     rows = db.query(
         Lead.platform, Lead.status, func.count().label("customers"),
         func.count().filter(Lead.intent_level.in_(("A", "B"))).label("high"),
@@ -137,5 +138,5 @@ def insights(_: User = Depends(get_current_user), db: Session = Depends(get_db))
         "summary": summary,
         "stages": list(stages.values()),
         "platforms": sorted(platforms.values(), key=lambda row: -row["customers"]),
-        "tasks": _by_task(db),
+        "tasks": _by_task(db,_),
     }

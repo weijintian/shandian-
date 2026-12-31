@@ -4,6 +4,7 @@ const channelName = key => ({douyin:"抖音",xiaohongshu:"小红书",kuaishou:"�
 const taskStates = {manual:"手动",paused:"已暂停",verification:"待登录验证",scanning:"扫描中",scheduled:"定时采集",error:"采集异常",unsupported:"未接入"};
 const taskTime = value => new Date(value).toLocaleString("zh-CN", {month:"2-digit",day:"2-digit",hour:"2-digit",minute:"2-digit",hour12:false});
 let defaultCity="", editingId=null, tasksVersion=0;
+let checkingSearch=null;
 const isManager=()=>currentUser?.role==="admin";
 
 function taskButton(label, action, primary=false) {
@@ -69,6 +70,7 @@ function renderTasks() {
   for(const [name,total] of totals)if(total)summary.push(`${name} ${total}`);
   byId("watch-summary").textContent=summary.join("　");
   const list=byId("task-list");
+  const expanded=new Set([...list.querySelectorAll("details[open]")].map(el=>el.closest(".task-item")?.id));
   if(!rows.length){
     list.innerHTML='<p class="task-none">'+(radarTasks.length?'没有匹配的任务，请调整筛选条件。':'暂无任务。新建抖音任务或从已授权的评论开始。')+'</p>';
     return;
@@ -78,31 +80,43 @@ function renderTasks() {
     const actions=[];
     if(t.can_takeover)actions.push(taskButton("接管任务",`takeoverTask(${id})`,true));
     if(t.can_manage && !busy && t.state!=="unsupported"){
-      if(t.state==="verification"){
-        if(t.mode==="browser")actions.push(taskButton("试跑一次",`runRadarTask(${id})`,true));
-        actions.push(taskButton(blockedAction(t),`resolveBlockedTask(${id})`,t.mode!=="browser"));
+      if(checkingSearch===id){
+        actions.push('<button type="button" class="btn btn-sm btn-secondary" disabled>正在检查搜索页…</button>');
       } else {
-        if(t.mode || t.task_type==="video"){
-          actions.push(taskButton(t.auto?"暂停":"开启定时采集",`changeWatch(${id},${!t.auto})`,!t.auto&&t.mode!=="browser"));
+        if(t.mode==="browser"&&t.task_type==="keyword"&&!t.auto&&t.state==="error"){
+          actions.push(taskButton("检查搜索页",`checkTaskSearch(${id})`,true));
         }
-        if(t.mode||t.task_type!=="keyword")actions.push(taskButton(t.mode==="browser"&&!t.auto?"试跑一次":"立即扫描",`runRadarTask(${id})`,t.auto||t.mode==="browser"));
+        if(t.state==="verification"){
+          if(t.mode==="browser")actions.push(taskButton("试跑一次",`runRadarTask(${id})`,true));
+          actions.push(taskButton(blockedAction(t),`resolveBlockedTask(${id})`,t.mode!=="browser"));
+        } else {
+          if(t.mode || t.task_type==="video"){
+            actions.push(taskButton(t.auto?"暂停":"开启定时采集",`changeWatch(${id},${!t.auto})`,!t.auto&&t.mode!=="browser"));
+          }
+          if(t.mode||t.task_type!=="keyword")actions.push(taskButton(t.mode==="browser"&&!t.auto?"试跑一次":"立即扫描",`runRadarTask(${id})`,t.auto||t.mode==="browser"&&t.state!=="error"));
+        }
+        if(isManager() && (t.mode||t.task_type==="keyword"))actions.push(taskButton("编辑",`editRule(${id})`));
       }
-      if(isManager() && (t.mode||t.task_type==="keyword"))actions.push(taskButton("编辑",`editRule(${id})`));
     }
     const more=[
-      taskButton("查看原文",`openBatch(${id})`),
-      taskButton("全部线索",`taskLeads(${id},0)`),
+      ...(isManager()?[taskButton("查看原文",`openBatch(${id})`)]:[]),
+      ...(!t.total_leads?[taskButton("全部线索",`taskLeads(${id},0)`)]:[]),
       taskButton("近 1 小时待跟进",`recentTask(${id})`)
     ];
-    if(t.mode==="browser" && t.can_manage)more.push(taskButton("查看浏览器",`openLogin()`));
-    if(t.can_manage && !busy)more.push(taskButton("删除任务",`deleteRadarTask(${id})`));
+    if(t.mode==="browser" && t.can_manage){
+      if(t.task_type==="keyword"&&!t.auto&&t.state!=="error"&&!busy&&checkingSearch!==id)
+        more.push(taskButton("检查搜索页",`checkTaskSearch(${id})`));
+      more.push(taskButton("查看浏览器",`openLogin()`));
+    }
+    if(t.can_manage && !busy && checkingSearch!==id)more.push(taskButton("删除任务",`deleteRadarTask(${id})`));
+    if(t.total_leads)actions.push(taskButton("全部线索",`taskLeads(${id},0)`));
     const type=t.task_type==="keyword"?"关键词":t.task_type==="video"?"指定作品":"账号";
     const mode=t.mode==="browser"?"内置浏览器":t.mode==="api"?"授权 API":"直接读取";
     let result=t.state==="verification"?blockedDetail(t):(t.auto&&t.result?t.result:t.last_result||t.result||"尚无扫描记录");
-    if(t.state==="error"&&result.startsWith("没有识别到可见作品，")){
-      result="上次搜索未识别到可见作品，未读取评论。请核对搜索词和抖音页面有无验证提示。";
+    if(t.state==="error"&&t.mode==="browser"&&t.task_type==="keyword"&&/^(没有识别到可见作品，|搜索页未显示可读取的作品链接。)/.test(result)){
+      result="上次搜索未识别到可用链接。"+(t.can_manage&&!t.auto?"点击「检查搜索页」可单独检查链接，不会读取评论。":"本次未读取评论。");
     }
-    const query=t.search_query?`<p>实际搜索词 <b>${escapeHtml(t.search_query)}</b></p>`:"";
+    const query=t.search_query?`<p>${t.expand?"基础词 · 轮换中":"实际搜索词"} <b>${escapeHtml(t.search_query)}</b></p>`:"";
     return `<article class="task-item" id="watch-${id}">
       <div class="task-main">
         <div><h3>${escapeHtml(t.target_value)}</h3> <span class="task-flag" data-state="${busy?"scanning":escapeHtml(t.state)}">${busy?"扫描中":t.state==="verification"?blockedTitle(t):taskStates[t.state]||"待确认"}</span></div>
@@ -111,15 +125,37 @@ function renderTasks() {
       </div>
       <div class="task-recent">
         <strong>累计 ${Number(t.total_leads)} 条</strong>　${t.auto?`每 ${t.minutes} 分钟`:t.mode?"定时采集未开启":""}
-        <p>${escapeHtml(busy?"正在检查作品和评论…":result)}</p>
+        <p>${escapeHtml(busy?(t.progress||"正在检查作品和评论…"):result)}</p>
         <p>${t.last_attempt_at?'上次检查 '+taskTime(t.last_attempt_at)+'　':''}${t.next_run&&!busy?'下次 '+taskTime(t.next_run):''}</p>
       </div>
       <div class="task-actions flex-row">${actions.join("")}${taskButton("高意向",`taskLeads(${id})`)}</div>
-      <details class="task-more"><summary>筛选条件与更多操作</summary>
+      <details class="task-more" ${expanded.has("watch-"+id)?"open":""}><summary>筛选条件与更多操作</summary>
         <p>评论筛选　${escapeHtml(t.terms||"不限关键词")}</p>
         <div class="flex-row">${more.join("")}</div>
       </details></article>`;
   }).join("");
+}
+
+async function checkTaskSearch(id,checked=false){
+  const task=radarTasks.find(t=>t.id===id);
+  if(checkingSearch!==null||!task?.can_manage||task.auto||task.mode!=="browser"||
+      task.task_type!=="keyword"||pendingTrials.has(id))return;
+  if(!checked)return withLogin("检查搜索页",()=>checkTaskSearch(id,true),task);
+  const user=currentUser;
+  checkingSearch=id;
+  renderTasks();
+  taskFeedback("正在检查「"+task.search_query+"」的搜索页。加载可能需要一分钟，不打开作品、不读取评论。");
+  try{
+    const data=await api("/api/collector/tasks/"+id+"/check-search",{method:"POST"});
+    if(user!==currentUser)return;
+    const note=data.count>0?`识别到 ${data.count} 个作品链接。未读取评论，未开启定时采集。`:data.message;
+    taskFeedback(`「${data.query}」搜索页检查完成，等待 ${data.seconds} 秒。${note}`);
+  }catch(e){
+    if(user===currentUser)handleTaskError(e,()=>checkTaskSearch(id,true),"检查搜索页",task);
+  }finally{
+    checkingSearch=null;
+    if(currentUser)renderTasks();
+  }
 }
 
 async function takeoverTask(id) {
@@ -135,6 +171,7 @@ async function takeoverTask(id) {
 }
 function resetTaskEditor(task=null) {
   editingId=task?.id||null;
+  byId("expand-query").checked=!!task?.expand;
   byId("task-form-title").textContent=task?"编辑抖音任务":"新建抖音任务";
   byId("editor-feedback").textContent="";
   byId("advanced-options").open=!!task?.mode&&task.mode!=="browser";
@@ -158,6 +195,7 @@ function updatePreview(){
   byId("auto-kind").disabled=direct||!!editingId;
   const video=byId("auto-kind").value==="video";
   const field=byId("edge-link");
+  byId("expand-row").hidden=video||mode!=="browser";
   field.placeholder=video?"粘贴抖音作品链接或分享文本":"例如 生日聚会";
   field.maxLength=video?2048:80;
   byId("keyword-label").textContent=video?"作品链接":"搜索关键词";
@@ -210,7 +248,7 @@ async function startAuto(enabled,checked=false){
       const result=await api("/api/radar/tasks",{method:"POST",body:JSON.stringify({target_value:text,task_type:"video",city_filter})});
       if(enabled)await api("/api/radar/tasks/"+result.id+"/watch?enabled=true",{method:"POST"});
     }else{
-      await api("/api/collector/auto",{method:"POST",body:JSON.stringify({text,kind,mode,city_filter,
+      await api("/api/collector/auto",{method:"POST",body:JSON.stringify({text,kind,mode,city_filter,...(byId("expand-query").checked?{expand:true}:{}),
         minutes:Number(byId("auto-minutes").value),task_id:editingId,terms:byId("comment-terms").value.trim(),enabled})});
     }
     showTasks();

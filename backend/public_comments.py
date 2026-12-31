@@ -1,6 +1,7 @@
 import os
 """Read visible public comments only. No persistent account or browser storage."""
 import re
+import time
 from urllib.parse import urlsplit
 
 def video_url(text):
@@ -35,40 +36,78 @@ def read_public_comments(target, limit):
         finally:
             browser.close()
 
-def visible_rows(page,limit):
-    # Some layouts render the list below the work, others behind a comments tab.
+def visible_rows(page,limit,*,check_page=None,wait_seconds=10,diagnosis=None):
+    """Wait for a late panel, then scroll within the existing read budget."""
+    from playwright.sync_api import TimeoutError as PlaywrightTimeout
     rows=page.locator('[data-e2e="comment-item"]:visible')
-    heading=page.get_by_text(re.compile(r"^(全部评论|评论[(（]\d+[)）])$")).first
-    if not rows.count() and heading.is_visible():
-        heading.scroll_into_view_if_needed(timeout=3000)
-        if heading.inner_text().strip().startswith("评论"):
-            try: heading.click(timeout=2500)
-            except Exception: pass
-    elif not rows.count():
-        toggle=page.locator('[data-e2e="feed-comment-icon"]:visible,[data-e2e="video-comment"]:visible,[data-e2e="comment-icon"]:visible').first
-        try: toggle.click(timeout=3000)
-        except Exception: pass
+    heading=page.get_by_text(re.compile(r"^全部评论(?:\s*[(（]?\d+[)）]?)?$")).first
+    toggle=page.locator('[data-e2e="feed-comment-icon"]:visible,[data-e2e="video-comment"]:visible,[data-e2e="comment-icon"]:visible').first
+    tab=page.get_by_text(re.compile(r"^评论\s*[(（]\d+[)）]$")).first
+    notices=page.locator('body :is(span,p,div,h3):visible:not([data-e2e="comment-item"] *):not([data-e2e="comment-item"])')
+    empty=notices.and_(page.get_by_text(re.compile(r"^(?:暂无评论|还没有评论|暂无评论，抢沙发|作者已关闭评论|评论已关闭|暂时没有更多评论)[。！!]?$"))).first
     items={}
-    title=page.title()[:256]
-    stale=0
-    for i in range(8):
+    deadline=time.monotonic()+wait_seconds
+    opened=scrolled=False
+    empty_since=None
+    stale=rounds=0
+    reason="评论区未加载"
+    while True:
+        if check_page:
+            check_page(page)
         before=len(items)
-        for item in parse_rows(rows,title,limit):
+        for item in parse_rows(rows,page.title()[:256],limit):
             items[item["author_id"],item["content"]]=item
             if len(items)>=limit:
-                return list(items.values())
-        stale=stale+1 if len(items)==before else 0
-        if (stale>=2 and items) or page.get_by_text("暂时没有更多评论",exact=True).first.is_visible():
-            break
-        last=rows.last if rows.count() else heading
-        if last.is_visible():
-            try:
-                last.scroll_into_view_if_needed(timeout=1800)
-                last.hover(timeout=1500)
-                page.mouse.wheel(0,520)
-            except Exception:
-                pass
+                break
+        if items:
+            stale=stale+1 if len(items)==before else 0
+            rounds+=1
+            if len(items)>=limit or stale>=2 or rounds>=8 or empty.is_visible():
+                break
+            last=rows.last if rows.count() else heading
+            if last.is_visible():
+                try:
+                    last.scroll_into_view_if_needed(timeout=1800)
+                    last.hover(timeout=1500)
+                    page.mouse.wheel(0,520)
+                except PlaywrightTimeout:
+                    pass
+        else:
+            now=time.monotonic()
+            if empty.is_visible():
+                empty_since=empty_since or now
+                if now-empty_since>=1.5:
+                    reason="页面提示暂无评论或已关闭"
+                    break
+            else:
+                empty_since=None
+            if now>=deadline:
+                break
+            if rows.count():
+                reason="已显示评论但未识别到正文"
+            elif heading.is_visible():
+                reason="评论列表未加载"
+                if not scrolled:
+                    try:
+                        heading.scroll_into_view_if_needed(timeout=1800)
+                        scrolled=True
+                    except PlaywrightTimeout:
+                        pass
+            elif not opened and empty_since is None:
+                trigger=tab if tab.is_visible() else toggle
+                if trigger.is_visible():
+                    opened=True
+                    reason="评论入口未响应"
+                    try:
+                        trigger.click(timeout=2500)
+                        reason="展开后未显示评论"
+                    except PlaywrightTimeout:
+                        pass
         page.wait_for_timeout(950)
+    if check_page:
+        check_page(page)
+    if diagnosis is not None and not items:
+        diagnosis["reason"]=reason
     return list(items.values())
 
 
@@ -76,9 +115,11 @@ def parse_rows(rows,title,limit):
     from backend.comment_time import comment_time
     items={}
     batch=rows.evaluate_all(r"""nodes=>{
-      const visible=e=>e&&e.getClientRects().length&&getComputedStyle(e).visibility!=='hidden';
+      const visible=e=>e&&e.getClientRects().length&&!e.closest('[hidden],[aria-hidden="true"]')&&
+        (e.checkVisibility?e.checkVisibility({opacityProperty:true,visibilityProperty:true}):getComputedStyle(e).visibility!=='hidden');
+      const author=a=>visible(a)&&a.innerText.trim()&&a.protocol==='https:'&&/^(www\.|m\.)?douyin\.com$/.test(a.hostname);
       const stamp=/^(刚刚|\d{1,4}(秒|分钟|小时|天|周|个月|月|年)前|[今昨]天\s*\d{1,2}:\d{2}|(?:\d{4}[-年])?\d{1,2}[-月]\d{1,2}日?(?:\s+\d{1,2}:\d{2})?)(?:\s*[·•].*)?$/;
-      const links=[...document.querySelectorAll('a[href*="/user/"]')].filter(a=>visible(a)&&a.innerText.trim()&&/^(www\.)?douyin\.com$/.test(a.hostname));
+      const links=[...document.querySelectorAll('a[href*="/user/"]')].filter(author);
       const out=[];
       for(const a of links){
         const name=a.innerText.trim(),path=a.pathname;
@@ -91,6 +132,7 @@ def parse_rows(rows,title,limit):
           const idx=lines.findIndex((s,i)=>i>start&&stamp.test(s));
           if(idx<0)continue;
           if(!box.closest('[data-e2e="comment-item"]')&&!lines.slice(idx+1).some(s=>s==='回复'))continue;
+          if(!box.closest('[data-e2e="comment-item"]')&&box.querySelector('[data-e2e="comment-item"]'))break;
           if([...box.querySelectorAll('a[href*="/user/"]')].some(b=>b!==a&&visible(b)&&b.innerText.trim()&&b.compareDocumentPosition(a)&4))break;
           const body=lines.slice(start+1,idx).filter(s=>!['作者','...','…','置顶','互关','朋友','粉丝','关注','已关注'].includes(s)).join('\n');
           if(body)out.push([name,path,body,lines[idx]]);
@@ -98,7 +140,7 @@ def parse_rows(rows,title,limit):
         }
       }
       for(const row of nodes){
-        const a=[...row.querySelectorAll('a[href*="/user/"]')].find(x=>visible(x)&&x.innerText.trim());
+        const a=[...row.querySelectorAll('a[href*="/user/"]')].find(author);
         const body=row.querySelector('[data-e2e="comment-level-1"],[data-e2e="comment-content"],[data-e2e="comment-text"]');
         if(!a||!visible(body)||body.contains(a))continue;
         const label=row.innerText.split('\n').find(s=>stamp.test(s.trim()))||"";

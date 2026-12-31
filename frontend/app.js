@@ -143,7 +143,19 @@ async function handleLogin() {
   }
 }
 
+async function changePassword(event){
+  event.preventDefault();
+  const next=byId("pw-new").value,feedback=byId("pw-feedback");
+  if(next!==byId("pw-again").value){feedback.textContent="两次新密码不一致";return}
+  try{
+    await api("/api/auth/password",{method:"POST",body:JSON.stringify({current:byId("pw-old").value,new_password:next})});
+    byId("password-box").close(); handleLogout();showToast("密码已更新，请重新登录");
+  }catch(e){feedback.textContent=e.message}
+}
 function handleLogout() {
+  byId("password-box")?.close();
+  cachedLeads=[];activeLeadId=null;leadRequest++;
+  for(const id of ["crm-list-items","crm-detail-panel","raw-list","task-list","ops"])byId(id)?.replaceChildren();
   salesBox.close();salesFeed=[];lastShown=0;document.getElementById('sales-feed').replaceChildren();
   currentBatch=null;document.getElementById("raw-box").hidden=true;document.getElementById("raw-list").replaceChildren();
   hideScreen();
@@ -167,6 +179,8 @@ async function enterApp() {
   try {
     currentUser = await api("/api/auth/me");
     drawSales();checkSales();
+    byId('export-sales').hidden=!isManager();
+    document.querySelector('[data-tab="dm"]').hidden=!isManager();
     document.querySelectorAll('[data-admin],[data-tab="settings"]').forEach(el=>el.hidden=!isManager());
     switchRadarSub("tasks");
     document.getElementById("login-view").classList.add("hidden");
@@ -206,6 +220,7 @@ function switchTab(tab, focusLeadId = null) {
 
 /* ================= 1. Dashboard ================= */
 async function loadDashboard() {
+  refreshOps();
   document.getElementById("overview-date").textContent = new Date().toLocaleDateString("zh-CN",{year:"numeric",month:"long",day:"numeric",weekday:"long"});
   try {
     loadRadarTasks();
@@ -599,11 +614,13 @@ function renderLeadDetail() {
     <details class="extra-stage"><summary>其他阶段</summary><div class="flex-row">
     <button class="btn btn-sm btn-secondary" onclick="updateLeadStatus(${l.id},'wechat_added')">已加微/留资</button>
     <button class="btn btn-sm btn-secondary" onclick="updateLeadStatus(${l.id},'visited')">已到店核销</button></div></details>
+    <div id="follow-plan"></div>
     <details id="journey"><summary>跟进记录</summary></details>
     <div class="quote-box" style="font-size:14.5px;">${escapeHtml(l.content)}</div>
 
     <div style="background:rgba(36,104,230,0.1);border:1px solid rgba(36,104,230,0.25);border-radius:10px;padding:11px 14px;margin-bottom:16px;font-size:12.5px;">
-      <strong style="color:#0b4bbd;">AI 意图诊断：</strong>${escapeHtml(l.ai_reason)}
+      <strong style="color:#0b4bbd;">意向判断　</strong>${escapeHtml(l.ai_reason)}
+      ${isManager()&&l.status==="pending"&&l.ai_reason?.startsWith("本地规则 · ")?`<button type="button" class="btn btn-secondary btn-sm" onclick="retryIntent(${l.id},this)">用 AI 复核</button>`:""}
       ${l.extracted_needs ? `<span style="color:var(--text-secondary);"> ｜ 需求提炼：${escapeHtml(l.extracted_needs)}</span>` : ""}
     </div>
 
@@ -642,22 +659,39 @@ function renderLeadDetail() {
 }
 
 async function claimLead(id) {
-  await api(`/api/leads/${id}/claim`, { method: "POST" });
+  try{await api(`/api/leads/${id}/claim`, { method: "POST" })}catch(e){showToast(e.message);return loadLeads()}
   showToast("认领成功，其他员工将看到你正在跟进");
   await loadLeads(new URLSearchParams(previousFilters).has("focus")?id:null);
 }
 
 async function updateLeadStatus(id, status) {
-  await api(`/api/leads/${id}`, { method: "PATCH", body: JSON.stringify({ status }) });
+  try{await api(`/api/leads/${id}`, { method: "PATCH", body: JSON.stringify({ status }) })}catch(e){return showToast(e.message)}
   showToast(`已切换状态为【${STATUS_LABELS[status]}】`);
   await loadLeads(new URLSearchParams(previousFilters).has("focus")?id:null);
 }
 
 async function saveLeadNote(id) {
   const note = document.getElementById("detail-note-input").value;
-  await api(`/api/leads/${id}`, { method: "PATCH", body: JSON.stringify({ follow_up_notes: note }) });
+  try{await api(`/api/leads/${id}`, { method: "PATCH", body: JSON.stringify({ follow_up_notes: note }) })}catch(e){return showToast(e.message)}
   showToast("跟进备注已保存");
   await loadLeads(new URLSearchParams(previousFilters).has("focus")?id:null);
+}
+
+async function retryIntent(id,button) {
+  button.disabled=true;
+  button.textContent="正在复核…";
+  try {
+    const result=await api(`/api/leads/${id}/retry-intent`,{method:"POST"});
+    showToast(`AI 复核完成，${result.intent_level} 级，${result.intent_score} 分`);
+    const note=byId("detail-note-input");
+    if(activeLeadId===id && (!note || note.value===note.defaultValue)){
+      await loadLeads(new URLSearchParams(previousFilters).has("focus")?id:null);
+    }else if(button.isConnected)button.textContent="已复核，刷新查看";
+  }catch(e){
+    showToast(e.message);
+    button.disabled=false;
+    button.textContent="用 AI 复核";
+  }
 }
 
 async function regenReplies(id) {
@@ -1029,9 +1063,16 @@ document.addEventListener('keydown',event=>{
   }
 });
 
-setInterval(()=>{
-  if(token&&!document.hidden&&!document.getElementById('tab-radar').classList.contains('hidden')&&!document.querySelector('#task-list details[open],#task-list :focus'))loadRadarTasks().catch(()=>{});
-},30000);
+let lastTaskRefresh=0, refreshingTasks=false;
+setInterval(async()=>{
+  if(refreshingTasks||!token||document.hidden||byId('tab-radar').classList.contains('hidden'))return;
+  const running=pendingTrials.size||radarTasks.some(task=>task.state==='scanning');
+  if(!running&&Date.now()-lastTaskRefresh<30000)return;
+  if(document.querySelector('#task-list details[open],#task-list :focus'))return;
+  refreshingTasks=true;
+  lastTaskRefresh=Date.now();
+  try { await loadRadarTasks(); } finally { refreshingTasks=false; }
+},4000);
 
 let edgeData=null,edgeBusy=false;
 const edgeEl=id=>document.getElementById('edge-'+id);
@@ -1107,6 +1148,8 @@ function recentTask(id){
 function timeBadge(l){
   if(!l.commented_at)return l.source_type==='dm'?'':'<small>评论时间未知</small>';
   const dt=new Date(l.commented_at),m=Math.max(0,Math.floor((Date.now()-dt)/60000));
+  if(/^\d+(?:周|个月|月|年)前$/.test(l.time_label||""))return '<small>采集时约 '+escapeHtml(l.time_label)+'</small>';
+  if(m>=7*1440 && dt.toISOString().endsWith('T16:00:00.000Z'))return '<small>约 '+dt.toLocaleDateString('zh-CN',{timeZone:"Asia/Shanghai"})+'</small>';
   const text=m<1?'刚刚':m<60?m+' 分钟前':m<1440?Math.floor(m/60)+' 小时前':dt.toLocaleDateString('zh-CN');
   return '<span class="badge '+(m<15?'badge-ok':'badge-platform')+'" title="'+dt.toLocaleString('zh-CN')+'">'+text+'</span>';
 }
@@ -1115,7 +1158,7 @@ setInterval(()=>{
   if(!document.getElementById('tab-dashboard').classList.contains('hidden'))loadDashboard();
   if(!document.getElementById('tab-leads').classList.contains('hidden')&&document.getElementById('filter-recent').value!=='0'){
     const note=document.getElementById('detail-note-input');
-    if(!note||(!note.matches(':focus')&&note.value===note.defaultValue))loadLeads().catch(()=>{});
+    if(!document.querySelector("#follow-plan input:focus,#follow-plan input[data-dirty]")&&(!note||(!note.matches(':focus')&&note.value===note.defaultValue)))loadLeads().catch(()=>{});
   }
 },60000);
 
@@ -1190,7 +1233,7 @@ async function checkSales(){
       salesFeed=feed;drawSales();
     }
     if(fresh.length){
-      const text=fresh.length>1?'有 '+fresh.length+' 条新提醒':fresh[0].kind==='lead'?'收到高意向咨询':'采集任务需要处理';
+      const text=fresh.length>1?'有 '+fresh.length+' 条新提醒':fresh[0].kind==='lead'?'收到高意向咨询':['claim','follow'].includes(fresh[0].kind)?'有待处理的客户':'采集任务需要处理';
       showToast(text+'，点击顶部提醒查看');
       if(document.hidden&&window.Notification?.permission==='granted'){
         try{const n=new Notification(text,{body:'打开工作台查看详情',tag:'sales'});n.onclick=()=>{window.focus();openSales()}}catch{}
@@ -1214,7 +1257,7 @@ function visitAlert(id){
   const read=readSalesIds();read.add(id);
   localStorage.setItem(salesKey()+'-items',JSON.stringify([...read].slice(-50)));
   drawSales();salesBox.close();
-  if(a.kind==='lead')switchTab('leads',a.ref);
+  if(['lead','claim','follow'].includes(a.kind))switchTab('leads',a.ref);
   else{
     showTasks();
     const log=document.getElementById('run-log');log.open=true;loadHistory();
@@ -1229,6 +1272,7 @@ async function enableSales(){
 async function loadJourney(id,el){
   try{
     const data=await api('/api/sales/customer/'+id);
+    if(el.isConnected&&activeLeadId===id)renderPlan(data,id);
     el.innerHTML=`<summary>跟进记录 · ${data.changes.length} 次　客户咨询 · ${data.count} 条</summary>`+
     data.changes.map(c=>`<p>${salesTime(c.time)}　${escapeHtml(c.actor)} · ${escapeHtml(STATUS_LABELS[c.stage]||c.stage)}</p>`).join('')+
     '<b>最近咨询 · 按入库时间</b>'+data.comments.map(c=>`<p>${salesTime(c.time)}　${escapeHtml(c.content)} ${safeVideo(c.url)?'<a target="_blank" rel="noopener noreferrer" href="'+escapeHtml(c.url)+'">查看作品</a>':''}</p>`).join('');
@@ -1239,3 +1283,44 @@ window.addEventListener('focus',checkSales);
 
 document.getElementById('hook-base').textContent=location.origin;
 if(token)enterApp();
+async function refreshOps(){
+  const box=byId("ops"),owner=token;
+  if(!owner||!currentUser||document.hidden)return;
+  try{
+    const d=await api("/api/operations");
+    if(owner!==token)return;
+    const warning=!d.scheduler||!d.active||d.overdue||d.backup==="失败"||d.delivery.startsWith("发送失败");
+    const title=!d.scheduler?"调度已停止":d.overdue?d.overdue+" 项检查超时":!d.active?"自动采集未开启":d.active+" 项定时任务已启用";
+    const rows=[["今日读取",d.read+" 条"],["近一小时评论¹",d.fresh+" 条"],["新增线索",d.added+" 条"],["已去重",d.duplicates+" 条"],["近三天作品",d.pool+" 部"],["累计成交额","¥"+(d.cents/100).toLocaleString("zh-CN")]];
+    box.classList.toggle("ops-warning",!!warning);
+    box.innerHTML=`<div class="ops-top"><strong>${title}</strong><span>最近成功扫描　${d.last?taskTime(d.last):"暂无记录"}</span><button class="btn btn-secondary btn-sm" onclick="showTasks()">检查任务</button></div>
+      <div class="ops-grid">${rows.map(([k,v])=>`<div>${k}<b>${v}</b></div>`).join("")}</div>
+      <details><summary>统计说明与服务状态</summary>今日按北京时间计算，仅统计升级后的扫描。读取次数含重复评论，¹ 指读取时发布不超过一小时。成交额按当前可见客户汇总。<br>本机数据库备份 · ${escapeHtml(d.backup)}　企业微信 · ${escapeHtml(d.delivery)}</details>`;
+    box.hidden=false;
+  }catch{
+    if(owner===token){box.hidden=false;box.classList.add("ops-warning");box.textContent="无法获取运行状态，请检查工作台连接。"}
+  }
+}
+setInterval(()=>{if(!byId("tab-dashboard").classList.contains("hidden")&&!byId("ops").querySelector("details[open]"))refreshOps()},30000);
+function renderPlan(data,id){
+  const lead=cachedLeads.find(x=>x.id===id),box=byId("follow-plan");
+  if(!box||!lead||lead.status==="invalid")return;
+  if(!isManager()&&lead.assigned_to_id!==currentUser.id){box.textContent="请先认领客户，再修改跟进信息。";return}
+  const won=lead.status==="won", dt=data.due?new Date(data.due):null;
+  const date=dt?new Date(dt.getTime()-dt.getTimezoneOffset()*60000).toISOString().slice(0,16):"";
+  const value=won?(data.cents==null?"":(data.cents/100).toFixed(2)):date;
+  box.innerHTML=`<label>${won?"成交金额（元）":"下次跟进（本机时间）"}<input id="plan-field" oninput="this.dataset.dirty=1" type="${won?"number":"datetime-local"}" ${won?'min="0" step="0.01"':""} value="${value}"></label>
+    <button class="btn btn-secondary btn-sm" onclick="savePlan(${id},${won})">${won?"记录金额":"保存提醒"}</button>`;
+}
+async function savePlan(id,won){
+  const field=byId("plan-field");
+  if(!field.reportValidity())return;
+  const v=field.value;
+  try{
+    const body=won?{cents:v?Math.round(Number(v)*100):null}:{due:v?new Date(v).toISOString():null};
+    await api("/api/sales/customer/"+id+"/plan",{method:"POST",body:JSON.stringify(body)});
+    delete field.dataset.dirty;
+    showToast(won?"成交金额已更新":v?"到期时将在工作台提醒":"已取消提醒");
+    checkSales();
+  }catch(e){showToast(e.message)}
+}

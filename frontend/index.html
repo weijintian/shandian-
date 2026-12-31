@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>声浪获客 AI · 本地生活获客工作台</title>
   <link rel="stylesheet" href="/static/styles.css?v=5" />
-  <link rel="stylesheet" href="/static/workflow.css?v=13">
+  <link rel="stylesheet" href="/static/workflow.css?v=24">
   <link rel="stylesheet" href="/static/insights.css?v=8">
   <script defer src="/static/vendor/chart.js?v=4.4.7"></script>
 </head>
@@ -83,6 +83,7 @@
             <div style="font-size:11px;color:var(--text-muted);" id="current-role-badge">admin</div>
           </div>
         </div>
+        <button class="btn btn-secondary btn-sm" style="width:100%;margin-bottom:5px" onclick="byId('password-box').showModal()">修改密码</button>
         <button class="btn btn-secondary btn-sm" style="width:100%;" onclick="handleLogout()">退出登录</button>
       </div>
     </aside>
@@ -106,6 +107,7 @@
         <section id="tab-insights" class="hidden"></section>
         <section id="tab-dashboard">
           <div class="overview"><h2>获客概况</h2><span id="overview-date"></span></div>
+          <div id="ops" role="status" hidden></div>
           <div id="next-action" class="work-next" hidden></div>
           <div class="grid-4" id="kpi-cards"></div>
 
@@ -180,7 +182,8 @@
                 <label><span id="keyword-label">搜索关键词</span><input id="edge-link" maxlength="2048" placeholder="例如 生日聚会" oninput="updatePreview()"></label>
                 <label>检查间隔<select id="auto-minutes"><option value="5">5 分钟</option><option selected value="10">10 分钟</option><option value="15">15 分钟</option><option value="30">30 分钟</option><option value="60">60 分钟</option></select></label>
               </div>
-              <div class="query-preview" id="search-preview" aria-live="polite"></div>
+              <label id="expand-row" class="ops-option"><input type="checkbox" id="expand-query"> 轮换相关搜索词 <small>不增加每轮检查数量</small></label>
+                <div class="query-preview" id="search-preview" aria-live="polite"></div>
               <label class="flow-section" for="comment-terms">评论关键词（选填）</label>
               <input id="comment-terms" maxlength="300" placeholder="例如 多少钱，预约，地址。用逗号分隔，留空分析全部评论">
               <details class="source-options" id="advanced-options">
@@ -294,7 +297,7 @@
                 <input id="filter-q" style="flex:1;min-width:180px;max-width:300px;" placeholder="搜昵称、评论关键词、场景..." onkeyup="if(event.key==='Enter') loadLeads()" />
                 <button class="btn btn-secondary btn-sm" onclick="loadLeads()">筛选</button><button class="btn btn-secondary btn-sm" onclick="clearLeadFilters();loadLeads()">重置</button>
               </div>
-              <button class="btn btn-success btn-sm" onclick="exportLeadsCSV()">导出 CSV</button>
+              <button class="btn btn-success btn-sm" id="export-sales" onclick="exportLeadsCSV()">导出 CSV</button>
             </div>
           </div>
 
@@ -316,7 +319,7 @@
               <div class="card-header">
                 <div>
                   <div class="card-title">抖音企业号私信 AI 客服联调</div>
-                  <div class="card-sub">此处测试会写入私信历史和高意向线索。无痕测试请使用门店与 AI 设置。</div>
+                  <div class="card-sub">此处为模拟对话，不计入正式获客统计。无痕测试请使用门店与 AI 设置。</div>
                 </div>
               </div>
               <div class="chat-box" id="dm-chat-box"></div>
@@ -539,8 +542,14 @@
     <button id="continue-after-login" class="btn btn-primary" onclick="continueLogin()" hidden>完成</button>
   </div>
 </dialog>
-<script src="/static/live.js?v=17"></script>
+<script src="/static/live.js?v=24"></script>
 <script src="/static/insights.js?v=8"></script>
-<script src="/static/workflow.js?v=17"></script>
-<script src="/static/app.js?v=17"></script></body>
+<script src="/static/workflow.js?v=24"></script>
+<script src="/static/app.js?v=24"></script><dialog id="password-box" onclose="this.querySelector('form').reset();byId('pw-feedback').textContent=''">
+<form onsubmit="changePassword(event)"><h3>修改登录密码</h3>
+<label>当前密码<input type="password" autocomplete="current-password" required id="pw-old"></label>
+<label>新密码（至少 12 位）<input type="password" autocomplete="new-password" minlength="12" maxlength="256" required id="pw-new"></label>
+<label>确认新密码<input type="password" autocomplete="new-password" required id="pw-again"></label>
+<p id="pw-feedback" role="status"></p><button type="button" class="btn btn-secondary" onclick="byId('password-box').close()">取消</button>
+<button class="btn btn-primary">保存并重新登录</button></form></dialog></body>
 </html>

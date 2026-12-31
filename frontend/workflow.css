@@ -151,3 +151,17 @@ body:has(#screen-box[open]) {overflow:hidden}
   #screen-box.desktop-mode {padding:15px}
   #screen-box.desktop-online {padding:10px}
 }
+#ops{border:1px solid #d8e6fa;border-radius:16px;padding:16px 20px;background:#fff;margin:14px 0;color:#47617f;font-size:13px;line-height:1.6}
+.ops-top,#follow-plan,.ops-option{display:flex;align-items:center;flex-wrap:wrap;gap:12px}
+.ops-top strong{color:#12634d;font-size:15px}.ops-warning .ops-top strong{color:#9b5200}
+.ops-top button{margin-left:auto}.ops-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(116px,1fr));gap:14px;margin:12px 0;padding:14px 0;border-block:1px solid #eaf0fa}
+.ops-grid b{display:block;color:#123960;font-size:18px;font-variant-numeric:tabular-nums}
+#ops summary{cursor:pointer;color:#2563b9}
+#follow-plan{align-items:flex-end;margin:12px 0;color:#426184;font-size:13px}
+#follow-plan input{display:block;margin-top:4px;max-width:100%}
+.ops-option{font-size:13px;color:#365885;margin-top:10px}.ops-option input{width:auto}
+.ops-option[hidden],#ops[hidden],#export-sales[hidden],.nav-item[hidden]{display:none!important}
+@media(max-width:560px){.ops-grid{grid-template-columns:1fr 1fr}.ops-top{gap:5px}.ops-top span{width:100%}.ops-top button{margin-left:0}}
+#password-box{color:#15365e;border:1px solid #dce8f6;border-radius:16px;width:min(400px,92vw);padding:24px}
+#password-box::backdrop{background:#12345366}#password-box label{display:block;margin:14px 0;font-size:14px}
+#password-box input{display:block;width:100%;margin:6px 0}#pw-feedback{color:#a74522}

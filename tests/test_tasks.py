@@ -4,7 +4,7 @@ import asyncio
 from datetime import datetime, timedelta
 from queue import Queue
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock,ANY
 
 import pytest
 from fastapi import FastAPI, HTTPException, Request
@@ -157,7 +157,7 @@ def test_takeover_requires_admin_and_confirmation(workspace, monkeypatch):
     search.assert_not_called()
     visible_status("logged_in")
     assert client.post(base+"/run").status_code == 428
-    search.assert_called_once_with(2,"天津 聚会",6,{})
+    search.assert_called_once_with(2,"天津 聚会",6,{},ANY)
 
 
 def test_takeover_respects_other_active_windows(workspace):
@@ -411,7 +411,7 @@ def test_existing_schedule_can_reopen_or_run_without_visible_menu(workspace,monk
     with session() as db:
         result = asyncio.run(radar.scan_video(tid,6,db,scheduled=True))
     assert result["ok"] and result["collected"]==0
-    search.assert_called_once_with(1,"天津 聚会",6,{})
+    search.assert_called_once_with(1,"天津 聚会",6,{},ANY)
 
 
 def test_desktop_owner_and_staff(workspace,monkeypatch):
@@ -635,12 +635,13 @@ def test_late_verification_stops_search_before_comments(workspace, monkeypatch):
     tid=client.post(AUTO,json=draft()).json()["id"]
     tab=collector.display.ensure.return_value.new_page.return_value
     tab.is_closed.return_value=False
-    tab.locator.return_value.evaluate_all.return_value=[]
+    tab.url="https://www.douyin.com/search/test"
+    tab.evaluate.return_value={"links":[f"https://www.douyin.com/video/12345{i}" for i in range(3)]}
     # Login preflight succeeds. A verification notice replaces a loading page
     # between the last link read and the final search check.
     def detect(p):
         if p is not tab: return "logged_in"
-        if tab.locator.call_count>=15: return "verification"
+        if tab.evaluate.call_count>=1: return "verification"
         return "unknown"
     monkeypatch.setattr(collector,"detect_page",detect)
     read=Mock()
