@@ -88,8 +88,26 @@ async def upload_asset(
 
     stored_name = f"{uuid.uuid4().hex}{ext}"
     save_path = UPLOAD_DIR / stored_name
-    content = await file.read()
-    save_path.write_bytes(content)
+    size=0
+    try:
+        with save_path.open("wb") as dest:
+            while chunk:=await file.read(1024*1024):
+                size+=len(chunk)
+                if size>150*1024*1024:
+                    raise HTTPException(413,"单个素材请控制在 150 MB 内")
+                dest.write(chunk)
+        if not size:raise HTTPException(422,"不能上传空文件")
+        if media_type=="image":
+            from PIL import Image
+            try:
+                with Image.open(save_path,formats=["JPEG","PNG","WEBP"]) as pic:
+                    if pic.width*pic.height>24000000:raise ValueError
+                    pic.verify()
+            except Exception:
+                raise HTTPException(422,"请选择有效且不超过 2400 万像素的图片")
+    except BaseException:
+        save_path.unlink(missing_ok=True)
+        raise
 
     asset = MediaAsset(
         filename=file.filename or stored_name,
@@ -97,7 +115,7 @@ async def upload_asset(
         file_url=f"/media/uploads/{stored_name}",
         media_type=media_type,
         tags=tags.strip() or "门店实拍",
-        file_size=len(content),
+        file_size=size,
         uploaded_by=current_user.display_name,
     )
     db.add(asset)
@@ -118,6 +136,7 @@ def delete_asset(
     fp = UPLOAD_DIR / asset.stored_name
     if fp.exists():
         fp.unlink(missing_ok=True)
+    db.query(VideoTask).filter_by(mode="picture",output_url=asset.file_url).update(dict(output_url="",error_msg="素材已移除，可重新使用提示词"))
     db.delete(asset)
     db.commit()
     return {"ok": True}
@@ -236,10 +255,12 @@ async def create_ai_gen_task(
 
 @router.get("/tasks")
 def list_video_tasks(
-    _: User = Depends(get_current_user),
+    viewer: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
     tasks = db.query(VideoTask).order_by(VideoTask.id.desc()).limit(50).all()
+    from backend.video_relay import Job,ready_parts
+    jobs={j.id:j for j in db.query(Job).filter(Job.id.in_([t.id for t in tasks if t.mode=="relay"]))}
     results = []
     for t in tasks:
         try:
@@ -251,6 +272,11 @@ def list_video_tasks(
                 "id": t.id,
                 "title": t.title,
                 "mode": t.mode,
+                "asset_ids": json.loads(t.source_asset_ids_json or "[]"),
+                "can_delete": t.mode!="relay" or viewer.role=="admin" or (t.id in jobs and jobs[t.id].owner==viewer.id),
+                "can_merge": bool(t.status=="failed" and t.id in jobs and jobs[t.id].owner==viewer.id and ready_parts(t,jobs[t.id])),
+                "mine": t.id in jobs and jobs[t.id].owner==viewer.id,
+                "relay_info": (jobs[t.id].model+" · "+jobs[t.id].params) if t.id in jobs else "",
                 "scene": t.scene,
                 "target_platform": t.target_platform,
                 "script_text": t.script_text,
@@ -276,6 +302,16 @@ def delete_video_task(
     task = db.query(VideoTask).filter(VideoTask.id == task_id).first()
     if not task:
         raise HTTPException(status_code=404, detail="任务不存在")
+    if task.mode=="picture" and task.status=="processing":
+        raise HTTPException(409,"生成中暂不能删除")
+    if task.mode=="relay":
+        from backend.video_relay import Job
+        if task.status in ("processing","queued"):
+            raise HTTPException(409,"生成中的任务不能删除")
+        job=db.get(Job,task_id)
+        if _.role!="admin" and (not job or job.owner!=_.id):
+            raise HTTPException(403,"只能删除自己生成的视频")
+        db.query(Job).filter_by(id=task_id).delete()
     db.delete(task)
     db.commit()
     return {"ok": True}

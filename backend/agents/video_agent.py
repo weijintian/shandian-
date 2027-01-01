@@ -82,8 +82,16 @@ async def generate_ktv_video_script(
     }
 
 
+def ffmpeg_path():
+    import imageio_ffmpeg
+    return shutil.which("ffmpeg") or imageio_ffmpeg.get_ffmpeg_exe()
+
+
 def check_ffmpeg_available() -> bool:
-    return shutil.which("ffmpeg") is not None
+    try:
+        return bool(ffmpeg_path())
+    except RuntimeError:
+        return False
 
 
 async def run_ffmpeg_remix(
@@ -133,18 +141,18 @@ async def run_ffmpeg_remix(
             seg_out = work_dir / f"seg_{idx}.mp4"
             if asset.media_type == "image":
                 cmd = [
-                    "ffmpeg", "-y", "-loop", "1", "-t", "4", "-i", str(src),
+                    ffmpeg_path(), "-y", "-loop", "1", "-t", "4", "-i", str(src),
                     "-vf", "scale=720:1280:force_original_aspect_ratio=increase,crop=720:1280,setsar=1,fps=30",
                     "-c:v", "libx264", "-pix_fmt", "yuv420p", "-an", str(seg_out),
                 ]
             else:
                 cmd = [
-                    "ffmpeg", "-y", "-t", "6", "-i", str(src),
+                    ffmpeg_path(), "-y", "-t", "6", "-i", str(src),
                     "-vf", "scale=720:1280:force_original_aspect_ratio=increase,crop=720:1280,setsar=1,fps=30",
                     "-c:v", "libx264", "-pix_fmt", "yuv420p", "-an", str(seg_out),
                 ]
             proc = await asyncio.to_thread(
-                subprocess.run, cmd, capture_output=True, text=True, timeout=120
+                subprocess.run, cmd, capture_output=True, text=True, errors="replace", timeout=120
             )
             if proc.returncode == 0 and seg_out.exists():
                 segment_files.append(seg_out)
@@ -160,18 +168,18 @@ async def run_ffmpeg_remix(
         )
         merged_video = work_dir / "merged.mp4"
         cmd_concat = [
-            "ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", str(concat_txt),
+            ffmpeg_path(), "-y", "-f", "concat", "-safe", "0", "-i", str(concat_txt),
             "-c", "copy", str(merged_video),
         ]
-        await asyncio.to_thread(subprocess.run, cmd_concat, capture_output=True, text=True, timeout=120)
+        await asyncio.to_thread(subprocess.run, cmd_concat, capture_output=True, text=True, errors="replace", timeout=120)
 
         if has_audio:
             cmd_final = [
-                "ffmpeg", "-y", "-i", str(merged_video), "-i", str(audio_path),
+                ffmpeg_path(), "-y", "-i", str(merged_video), "-i", str(audio_path),
                 "-c:v", "copy", "-c:a", "aac", "-shortest", str(output_path),
             ]
             proc_final = await asyncio.to_thread(
-                subprocess.run, cmd_final, capture_output=True, text=True, timeout=120
+                subprocess.run, cmd_final, capture_output=True, text=True, errors="replace", timeout=120
             )
             if proc_final.returncode != 0:
                 shutil.copy(merged_video, output_path)

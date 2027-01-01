@@ -40,12 +40,21 @@ def _local_response(comment: str, profile: dict) -> str:
     address = profile["address"] or profile["district"]
     if address and re.search("在哪|地址|位置|怎么走|哪里", comment):
         return f"您好，我们的地址是{address}。"
-    if profile["business_hours"] and re.search("营业|开门|关门|几点", comment):
+    if profile["business_hours"] and re.search("营业|开门|关门|几点打烊", comment):
         return f"您好，我们的营业时间是{profile['business_hours']}。"
     if re.search("价格|多少钱|套餐|收费|报价|团购", comment):
         prices = [f"{p['name']} {p['price']}" for p in _packages(profile) if p.get("price")]
         if prices:
             return "您好，套餐参考价为" + "、".join(prices[:3]) + "，以门店确认为准。"
+    if profile["industry"].upper()=="KTV":
+        text=re.sub(r"\s+","",comment)
+        day=re.search(r"今晚|今天|今夜|明晚|明天|后天|现在|周[一二三四五六日末]|星期[一二三四五六日天]|\d{1,2}月\d{1,2}[日号]",text)
+        hour=re.search(r"(?:[0-2]?\d|[一二三四五六七八九十两]{1,3})(?:点|时|[:：]\d{2})",text)
+        people=re.search(r"(?:\d{1,3}|[一二三四五六七八九十两]{1,4})个?(?:人|位)",text)
+        if day or people or hour:
+            missing=[label for known,label in ((day,"哪天到店"),(hour or (day and day[0]=="现在"),"几点到"),(people,"几位同行")) if not known]
+            ask="请问"+"、".join(missing)+"？" if missing else "已了解您的到店时间和人数。"
+            return "您好，"+ask+"我帮您核实包厢和费用，以门店确认为准。"
     question = {
         "KTV": "请问计划哪天到店、预计几位？我们可以帮您核实包厢和价格。",
         "餐饮": "请问哪天用餐、预计几位？我们可以帮您核实桌位。",

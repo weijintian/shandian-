@@ -47,16 +47,29 @@ function safeVideo(raw,platform=""){
 }
 function contactTools(l){
   if(l.demo)return '<div class="contact-panel">历史模拟评论 · 仅供演示，请勿联系。</div>';
+  if(l.status==="invalid")return '<div class="contact-panel">已标记无效，停止联系。</div>';
+  if(l.status==="won")return '<div class="contact-panel">已成交，已关闭首次私信。</div>';
   const url=safeVideo(l.source_video_url,l.platform);
   const profile=/^[a-zA-Z0-9_-]{1,128}$/.test(l.profile_id||"")?"https://www.douyin.com/user/"+l.profile_id:"";
-  return `<div class="contact-panel"><strong>人工私信</strong><p>核对昵称与原评论，在对应平台发送后再确认。复制不会改变跟进状态。</p>
+  const direct=profile&&l.platform==="douyin"&&isManager()&&l.status==="pending";
+  const draft=l.selected_reply||l.suggested_replies?.[0]?.text||"您好，看到您在评论区的咨询，请问您预计哪天到店、几位同行？";
+  return `<div class="contact-panel"><strong>${direct?"抖音私信":"人工私信"}</strong>
+    ${direct?'<textarea id="lead-draft" maxlength="500" rows="2" style="margin:8px 0;width:100%" aria-label="私信草稿" oninput="this.dataset.dirty=1">'+escapeHtml(draft.slice(0,500))+'</textarea>':""}
+    <p>${l.status==="pending"?"请核对客户昵称，在抖音确认发送后再标记已联系。":"已有联系记录，请先查看原对话，避免重复发送。"}</p>
     <div class="flex-row">
-    ${profile?'<a class="btn btn-primary btn-sm" rel="noopener noreferrer" target="_blank" href="'+profile+'">打开用户主页</a>':""}
+    ${direct?'<button class="btn btn-primary btn-sm" onclick="composeDouyin('+Number(l.id)+')">去抖音发私信</button><button class="btn btn-secondary btn-sm" onclick="copyText(byId(\'lead-draft\').value)">复制草稿</button>':""}
+    ${profile?'<a class="btn btn-secondary btn-sm" rel="noopener noreferrer" target="_blank" href="'+profile+'">打开用户主页</a>':""}
     ${url?'<a class="btn btn-secondary btn-sm" rel="noopener noreferrer" target="_blank" href="'+escapeHtml(url)+'">查看原作品</a>':""}
     ${!url&&!profile?'<span>无来源链接，请在原平台核实用户身份。</span>':""}
     <button class="btn btn-secondary btn-sm" onclick="copyLeadInfo(${Number(l.id)})">复制昵称和评论</button>
     ${l.status==="pending"?'<button class="btn btn-success btn-sm" onclick="confirmContact('+Number(l.id)+')">我已发送私信</button>':""}
     </div></div>`;
+}
+async function composeDouyin(id){
+  const lead=cachedLeads.find(l=>l.id===id);
+  const draft=byId("lead-draft")?.value.trim();
+  if(!lead||!draft)return showToast("请先填写私信内容");
+  await openLogin(null,"conversation",{lead_id:id,text:draft});
 }
 async function copyText(text){
   try{await navigator.clipboard.writeText(text);showToast("已复制，尚未发送")}catch{window.prompt("请手动复制",text)}
@@ -66,7 +79,7 @@ function copyLeadInfo(id){
   if(l)copyText(l.author_name+" · "+l.content);
 }
 async function confirmContact(id){
-  if(confirm("确认已在原平台发送私信？这将标记为已触达。"))await updateLeadStatus(id,"contacted");
+  if(confirm("确认已在原平台发送私信？这将标记为已触达。"))await updateLeadStatus(id,"contacted",byId("lead-draft")?.value.trim()||undefined);
 }
 let token = localStorage.getItem("ktv_token") || "";
 let currentUser = null;
@@ -153,6 +166,7 @@ async function changePassword(event){
   }catch(e){feedback.textContent=e.message}
 }
 function handleLogout() {
+  if(typeof resetStudio==="function") resetStudio();
   byId("password-box")?.close();
   cachedLeads=[];activeLeadId=null;leadRequest++;
   for(const id of ["crm-list-items","crm-detail-panel","raw-list","task-list","ops"])byId(id)?.replaceChildren();
@@ -214,8 +228,8 @@ function switchTab(tab, focusLeadId = null) {
     loadLeads(focusLeadId);
   }
   if (tab === "dm") loadDMHistory();
-  if (tab === "video") loadVideoStudio();
-  if (tab === "settings") loadSettings();
+  if (tab === "video") {loadVideoStudio();videoConfig(false);picConfig(false)}
+  if (tab === "settings") {loadSettings();videoConfig(true);picConfig(true)}
 }
 
 /* ================= 1. Dashboard ================= */
@@ -513,7 +527,17 @@ async function deleteAccount(id) {
 }
 
 /* ================= 3. Split-Pane CRM ================= */
+function openDue(){
+  clearLeadFilters();
+  byId("filter-status").value="due";
+  activeLeadId=null;
+  switchTab("leads");
+  window.scrollTo(0,0);
+}
 async function loadLeads(focus=null) {
+  const dueOnly=byId("filter-status").value==="due";
+  byId("filter-recent").disabled=dueOnly;
+  if(dueOnly)byId("filter-recent").value="0";
   const params = new URLSearchParams({
     platform: document.getElementById("filter-platform").value,
     intent_level: document.getElementById("filter-intent").value,
@@ -531,15 +555,19 @@ async function loadLeads(focus=null) {
   params.set("offset",leadOffset);
   const data=await api(`/api/leads?${params.toString()}`);
   if(request!==leadRequest)return;
+  if(!data.length&&leadOffset>0){
+    leadOffset=Math.max(0,leadOffset-200);
+    return loadLeads(focus);
+  }
   cachedLeads=data;
   document.getElementById("scope-label").textContent=searchFilter?"关键词 · "+(radarTasks.find(x=>x.id===searchFilter)?.target_value||"任务 #"+searchFilter) : videoFilter?"当前作品 · "+videoFilter:"";
   document.getElementById("lead-pages").innerHTML=params.has("focus")?'<button class="btn btn-secondary btn-sm" onclick="loadLeads()">全部客户</button>':leadOffset||data.length===200?`<button class="btn btn-sm btn-secondary" ${leadOffset?"":"disabled"} onclick="leadOffset-=200;loadLeads()">上一页</button>第 ${leadOffset/200+1} 页<button class="btn btn-sm btn-secondary" ${data.length===200?"":"disabled"} onclick="leadOffset+=200;loadLeads()">下一页</button>`:"";
-  document.getElementById("crm-list-count").textContent = `客户线索 · ${cachedLeads.length} 条　${recent==="0"?"按意向分排序":"按评论时间倒序"}`;
+  document.getElementById("crm-list-count").textContent = `客户线索 · ${cachedLeads.length} 条　${dueOnly?"最早到期优先":recent==="0"?"按意向分排序":"按评论时间倒序"}`;
 
   const listEl = document.getElementById("crm-list-items");
   if (!cachedLeads.length) {
     listEl.innerHTML = `<div style="text-align:center;color:var(--text-muted);padding:40px 10px;">暂无符合条件的线索</div>`;
-    document.getElementById("crm-detail-panel").innerHTML = `<div style="text-align:center;color:var(--text-muted);padding:120px 20px;">未标明发布时间的评论不进入近期列表，请切换「全部时间」查看。</div>`;
+    document.getElementById("crm-detail-panel").innerHTML = `<div style="text-align:center;color:var(--text-muted);padding:120px 20px;">${dueOnly?"当前没有符合条件的到期提醒。":"暂无符合条件的客户。近期列表不含时间未知的评论。"}<br><button class="btn btn-secondary btn-sm" onclick="openSegment(0)">查看全部客户</button></div>`;
     return;
   }
 
@@ -651,7 +679,7 @@ function renderLeadDetail() {
     <div style="margin-top:16px;padding-top:14px;border-top:1px solid var(--border-subtle);">
       <label style="display:block;font-size:12px;color:var(--text-secondary);margin-bottom:6px;">跟进备注（服务需求、预计到店时间、后续安排）</label>
       <div class="flex-row">
-        <input id="detail-note-input" style="flex:1;" value="${escapeHtml(l.follow_up_notes || "")}" placeholder="例如：已私信发生日券，客户加微预订周六晚8点中包" />
+        <input id="detail-note-input" maxlength="2000" style="flex:1;" value="${escapeHtml(l.follow_up_notes || "")}" placeholder="例如：已私信发生日券，客户加微预订周六晚8点中包" />
         <button class="btn btn-primary btn-sm" onclick="saveLeadNote(${l.id})">保存备注</button>
       </div>
     </div>
@@ -664,8 +692,8 @@ async function claimLead(id) {
   await loadLeads(new URLSearchParams(previousFilters).has("focus")?id:null);
 }
 
-async function updateLeadStatus(id, status) {
-  try{await api(`/api/leads/${id}`, { method: "PATCH", body: JSON.stringify({ status }) })}catch(e){return showToast(e.message)}
+async function updateLeadStatus(id, status, selected_reply) {
+  try{await api(`/api/leads/${id}`, { method: "PATCH", body: JSON.stringify({ status, selected_reply }) })}catch(e){return showToast(e.message)}
   showToast(`已切换状态为【${STATUS_LABELS[status]}】`);
   await loadLeads(new URLSearchParams(previousFilters).has("focus")?id:null);
 }
@@ -752,7 +780,8 @@ async function sendSimulatedDM() {
 
 /* ================= 5. AI Video Studio ================= */
 function switchVideoSub(sub) {
-  ["script", "remix", "aigen", "gallery"].forEach((k) => {
+  if(["gallery","library","picture"].includes(sub))loadVideoStudio();
+  ["script", "remix", "aigen", "gallery","picture","library"].forEach((k) => {
     document.getElementById(`vid-st-${k}`).classList.toggle("active", k === sub);
     document.getElementById(`vid-pane-${k}`).classList.toggle("hidden", k !== sub);
   });
@@ -767,9 +796,10 @@ function applyScriptTemplate(scene, notes) {
 async function loadVideoStudio() {
   const st = await api("/api/video/status");
   const badge = document.getElementById("ffmpeg-status-badge");
-  badge.textContent = st.ffmpeg_available ? "FFmpeg 渲染引擎就绪" : "本地未装 FFmpeg（Docker服务器自动启用）";
+  badge.textContent = st.ffmpeg_available ? "FFmpeg 渲染引擎就绪" : "仅实拍混剪需要 FFmpeg";
 
   const assets = await api("/api/video/assets");
+  renderLibrary(assets);
   document.getElementById("asset-list").innerHTML = assets.length
     ? assets
         .map(
@@ -795,6 +825,7 @@ async function loadVideoStudio() {
     : `<div style="grid-column:1/-1;font-size:12.5px;color:var(--text-muted);padding:20px 0;">暂未上传门店实拍视频或图片素材</div>`;
 
   const tasks = await api("/api/video/tasks");
+  studioTasks(tasks);
   document.getElementById("video-tasks-list").innerHTML = tasks.length
     ? tasks
         .map(
@@ -802,14 +833,15 @@ async function loadVideoStudio() {
         <div class="card">
           <div class="flex-between" style="margin-bottom:10px;">
             <div class="flex-row">
-              <span class="badge badge-platform">${t.mode}</span>
+              <span class="badge badge-platform">${escapeHtml(({picture:t.scene,relay:t.scene,script:"脚本",remix:"混剪",ai_gen:"旧版生成"})[t.mode]||t.mode)}</span>
               <strong>${escapeHtml(t.title)}</strong>
-              <span class="badge ${t.status === "completed" ? "badge-ok" : "badge-B"}">${t.status}</span>
+              <span class="badge ${t.status === "completed" ? "badge-ok" : "badge-B"}">${escapeHtml(({processing:"生成中",queued:"云端排队",failed:"生成失败",completed:"已完成",draft:"草稿"})[t.status]||t.status)}</span>
             </div>
-            <button class="btn btn-danger btn-sm" onclick="deleteVideoTask(${t.id})">删除</button>
+            <button class="btn btn-danger btn-sm" ${t.can_delete===false||["picture","relay"].includes(t.mode)&&["queued","processing"].includes(t.status)?"disabled":""} onclick="deleteVideoTask(${t.id})">删除</button>
           </div>
+          ${studioCard(t)}
           ${t.script_text ? `<div class="quote-box"><strong>口播文案：</strong>${escapeHtml(t.script_text)}</div>` : ""}
-          ${t.captions_tags ? `<div style="font-size:12px;color:var(--brand-cyan);margin-bottom:8px;">${escapeHtml(t.captions_tags)}</div>` : ""}
+          ${t.captions_tags && t.mode!=="relay" ? `<div style="font-size:12px;color:var(--brand-cyan);margin-bottom:8px;">${escapeHtml(t.captions_tags)}</div>` : ""}
           ${
             t.storyboard && t.storyboard.length
               ? `<div style="font-size:12.5px;color:var(--text-secondary);margin-bottom:8px;">
@@ -817,7 +849,7 @@ async function loadVideoStudio() {
                  </div>`
               : ""
           }
-          ${t.output_url ? `<video controls src="${t.output_url}" style="max-height:280px;border-radius:10px;margin-top:8px;"></video>` : ""}
+          ${t.output_url && t.mode!=="picture" ? `<video controls preload="metadata" src="${escapeHtml(t.output_url)}" style="max-height:280px;border-radius:10px;margin-top:8px;"></video>` : ""}
           ${t.error_msg ? `<div style="font-size:12px;color:#915000;margin-top:6px;">${escapeHtml(t.error_msg)}</div>` : ""}
         </div>`
         )
@@ -844,6 +876,7 @@ async function uploadAsset() {
 }
 
 async function deleteAsset(id) {
+  if(!confirm("确认删除这个素材？已生成的视频仍保留。"))return;
   await api(`/api/video/assets/${id}`, { method: "DELETE" });
   selectedAssetIds.delete(id);
   loadVideoStudio();
@@ -880,19 +913,8 @@ async function createRemixTask() {
   switchVideoSub("gallery");
 }
 
-async function createAIGenTask() {
-  const prompt = document.getElementById("aigen-prompt").value.trim();
-  if (!prompt) return showToast("请输入画面提示词");
-  const res = await api("/api/video/tasks/ai-gen", {
-    method: "POST",
-    body: JSON.stringify({ title: document.getElementById("aigen-title").value || "AI氛围片头", prompt }),
-  });
-  showToast(res.error_msg || "任务已提交");
-  await loadVideoStudio();
-  switchVideoSub("gallery");
-}
-
 async function deleteVideoTask(id) {
+  if(!confirm("确认删除这条作品记录？"))return;
   await api(`/api/video/tasks/${id}`, { method: "DELETE" });
   loadVideoStudio();
 }
@@ -1158,7 +1180,7 @@ setInterval(()=>{
   if(!document.getElementById('tab-dashboard').classList.contains('hidden'))loadDashboard();
   if(!document.getElementById('tab-leads').classList.contains('hidden')&&document.getElementById('filter-recent').value!=='0'){
     const note=document.getElementById('detail-note-input');
-    if(!document.querySelector("#follow-plan input:focus,#follow-plan input[data-dirty]")&&(!note||(!note.matches(':focus')&&note.value===note.defaultValue)))loadLeads().catch(()=>{});
+    if(!loginModal.open&&!document.querySelector("#lead-draft:focus,#lead-draft[data-dirty],#follow-plan input:focus,#follow-plan input[data-dirty]")&&(!note||(!note.matches(':focus')&&note.value===note.defaultValue)))loadLeads().catch(()=>{});
   }
 },60000);
 
@@ -1273,7 +1295,8 @@ async function loadJourney(id,el){
   try{
     const data=await api('/api/sales/customer/'+id);
     if(el.isConnected&&activeLeadId===id)renderPlan(data,id);
-    el.innerHTML=`<summary>跟进记录 · ${data.changes.length} 次　客户咨询 · ${data.count} 条</summary>`+
+    el.innerHTML=`<summary>阶段变化 · ${data.changes.length} 次　备注 · ${data.notes.length} 条　客户咨询 · ${data.count} 条</summary>`+
+    data.notes.map(n=>`<p>${salesTime(n.time)}　${escapeHtml(n.actor)} · ${escapeHtml(n.body)}</p>`).join('')+
     data.changes.map(c=>`<p>${salesTime(c.time)}　${escapeHtml(c.actor)} · ${escapeHtml(STATUS_LABELS[c.stage]||c.stage)}</p>`).join('')+
     '<b>最近咨询 · 按入库时间</b>'+data.comments.map(c=>`<p>${salesTime(c.time)}　${escapeHtml(c.content)} ${safeVideo(c.url)?'<a target="_blank" rel="noopener noreferrer" href="'+escapeHtml(c.url)+'">查看作品</a>':''}</p>`).join('');
   }catch{el.textContent='记录暂时无法加载'}
@@ -1291,9 +1314,9 @@ async function refreshOps(){
     if(owner!==token)return;
     const warning=!d.scheduler||!d.active||d.overdue||d.backup==="失败"||d.delivery.startsWith("发送失败");
     const title=!d.scheduler?"调度已停止":d.overdue?d.overdue+" 项检查超时":!d.active?"自动采集未开启":d.active+" 项定时任务已启用";
-    const rows=[["今日读取",d.read+" 条"],["近一小时评论¹",d.fresh+" 条"],["新增线索",d.added+" 条"],["已去重",d.duplicates+" 条"],["近三天作品",d.pool+" 部"],["累计成交额","¥"+(d.cents/100).toLocaleString("zh-CN")]];
+    const rows=[["今日读取",d.read+" 条"],["今日读到的新评¹",d.fresh+" 条"],["新增线索",d.added+" 条"],["已去重",d.duplicates+" 条"],["近三天作品",d.pool+" 部"],["累计成交额","¥"+(d.cents/100).toLocaleString("zh-CN")]];
     box.classList.toggle("ops-warning",!!warning);
-    box.innerHTML=`<div class="ops-top"><strong>${title}</strong><span>最近成功扫描　${d.last?taskTime(d.last):"暂无记录"}</span><button class="btn btn-secondary btn-sm" onclick="showTasks()">检查任务</button></div>
+    box.innerHTML=`<div class="ops-top"><strong>${title}</strong><span>最近成功扫描　${d.last?taskTime(d.last):"暂无记录"}</span><button class="btn btn-primary btn-sm" onclick="openSegment(1,'all','',true,0,60)">近一小时待联系 ${d.waiting} 人</button><button class="btn btn-secondary btn-sm" onclick="openDue()">到期跟进 ${d.due} 人</button><button class="btn btn-secondary btn-sm" onclick="showTasks()">检查任务</button></div>
       <div class="ops-grid">${rows.map(([k,v])=>`<div>${k}<b>${v}</b></div>`).join("")}</div>
       <details><summary>统计说明与服务状态</summary>今日按北京时间计算，仅统计升级后的扫描。读取次数含重复评论，¹ 指读取时发布不超过一小时。成交额按当前可见客户汇总。<br>本机数据库备份 · ${escapeHtml(d.backup)}　企业微信 · ${escapeHtml(d.delivery)}</details>`;
     box.hidden=false;
@@ -1309,8 +1332,17 @@ function renderPlan(data,id){
   const won=lead.status==="won", dt=data.due?new Date(data.due):null;
   const date=dt?new Date(dt.getTime()-dt.getTimezoneOffset()*60000).toISOString().slice(0,16):"";
   const value=won?(data.cents==null?"":(data.cents/100).toFixed(2)):date;
-  box.innerHTML=`<label>${won?"成交金额（元）":"下次跟进（本机时间）"}<input id="plan-field" oninput="this.dataset.dirty=1" type="${won?"number":"datetime-local"}" ${won?'min="0" step="0.01"':""} value="${value}"></label>
-    <button class="btn btn-secondary btn-sm" onclick="savePlan(${id},${won})">${won?"记录金额":"保存提醒"}</button>`;
+  const overdue=!won&&dt&&dt.getTime()<=Date.now();
+  box.innerHTML=`${overdue?'<strong style="color:#a45100">已到期 · 请跟进</strong> ':""}<label>${won?"成交金额（元）":"下次跟进（本机时间）"}<input id="plan-field" oninput="this.dataset.dirty=1" type="${won?"number":"datetime-local"}" ${won?'min="0" step="0.01"':""} value="${value}"></label>
+    <button class="btn btn-secondary btn-sm" onclick="savePlan(${id},${won})">${won?"记录金额":"保存提醒"}</button>
+    ${won?"":[[30,"30 分钟后"],[120,"2 小时后"],[1440,"24 小时后"]].map(([mins,label])=>`<button class="btn btn-secondary btn-sm" onclick="planLater(${id},${mins})">${label}</button>`).join("")}
+    ${overdue?`<button class="btn btn-primary btn-sm" onclick="planLater(${id},0)">完成本次跟进</button>`:""}`;
+}
+function planLater(id,minutes){
+  if(id!==activeLeadId)return;
+  const when=new Date(Date.now()+minutes*60000);
+  byId("plan-field").value=minutes?new Date(when.getTime()-when.getTimezoneOffset()*60000).toISOString().slice(0,16):"";
+  return savePlan(id,false);
 }
 async function savePlan(id,won){
   const field=byId("plan-field");
@@ -1321,6 +1353,10 @@ async function savePlan(id,won){
     await api("/api/sales/customer/"+id+"/plan",{method:"POST",body:JSON.stringify(body)});
     delete field.dataset.dirty;
     showToast(won?"成交金额已更新":v?"到期时将在工作台提醒":"已取消提醒");
-    checkSales();
+    checkSales();refreshOps();
+    if(activeLeadId===id&&field.isConnected){
+      if(byId("filter-status").value==="due")await loadLeads();
+      else renderPlan(body,id);
+    }
   }catch(e){showToast(e.message)}
 }

@@ -160,7 +160,11 @@ function applyLoginState(data){
     }
   }
   const next=byId("continue-after-login");
-  next.hidden=state!=="logged_in"||!data.ready||(desktopMode&&!desktopConnected);
+  if(!byId("dm-preview-note").hidden && ["logged_in","unknown"].includes(state)){
+    byId("login-state-text").textContent="抖音私信";
+    byId("login-guide").textContent="在下方抖音窗口确认发送。关闭窗口后定时扫描会继续。";
+  }
+  next.hidden=!byId("dm-preview-note").hidden||state!=="logged_in"||!data.ready||(desktopMode&&!desktopConnected);
   next.textContent=afterLogin?.label||"完成，返回工作台";
   updateStartLabel();
   if(readinessChanged&&currentUser&&!byId("radar-pane-tasks").classList.contains("hidden"))renderTasks();
@@ -250,6 +254,7 @@ async function openLogin(next=null,action="view",body={},retry=false){
   if(!isManager())return;
   const version=++modalVersion;
   ++statusVersion;
+  byId("dm-preview-note").hidden=true;
   afterLogin=next;
   if(next)next.confirmedAt=0;
   byId("resume-option").hidden=!next?.resumeId;
@@ -273,6 +278,14 @@ async function openLogin(next=null,action="view",body={},retry=false){
   try{
     const result=await windowCall(action,body);
     if(version!==modalVersion)return;
+    if(action==="conversation"&&result.conversation){
+      const note=byId("dm-preview-note");
+      note.hidden=false;
+      note.textContent="收件人 · "+(cachedLeads.find(l=>l.id===body.lead_id)?.author_name||"请核对昵称")+"　"+result.conversation+" ";
+      const copy=document.createElement("button");
+      copy.className="btn btn-secondary btn-sm";copy.textContent="复制草稿";
+      copy.onclick=()=>copyText(body.text);note.append(copy);
+    }
     const canOpen=result.open&&(result.desktop||result.login_state!=="network_error")&&!result.preview_active;
     setDesktopMode(canOpen&&result.desktop===true);
     applyLoginState(result);
@@ -321,6 +334,7 @@ function hideScreen(){
     byId("check-login").disabled=false;
   }
   afterLogin=null;
+  byId("dm-preview-note").hidden=true;byId("dm-preview-note").replaceChildren();
   stopStream();
   setDesktopMode(false);
   return closing;

@@ -107,6 +107,7 @@ def init_seed_data():
 async def lifespan(_: FastAPI):
     Base.metadata.create_all(bind=engine)
     init_seed_data()
+    video_relay.resume()
     import asyncio
     worker = asyncio.create_task(radar_leads_router.poll_videos())
     desktop_job = asyncio.create_task(collector.desktop_events())
@@ -143,6 +144,8 @@ app.include_router(xiaohongshu.router)
 app.include_router(auth_router.router)
 app.include_router(store_router.router)
 app.include_router(radar_leads_router.router)
+from backend import video_relay, image_studio
+app.include_router(video_relay.router)
 app.include_router(video_router.router)
 app.include_router(accounts_router.router)
 

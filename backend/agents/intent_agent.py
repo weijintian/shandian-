@@ -8,16 +8,24 @@ from backend.agents.llm_client import ModelError, chat_completion, safe_parse_js
 from backend.models import StoreProfile
 
 
-SPAM = re.compile(r"互关|互赞|回关|专业代运营|私信领|兼职|代订加我|联系我订|找我订|招聘|招人|无需订房|不订房|不想去|不去了|不要订|别去|避雷|已经订好|不需要|已订好")
+SPAM = re.compile(r"互关|互赞|回关|专业代运营|私信领|兼职|代订加我|联系我订|找我订|招聘|招人|无需订房|不订房|不想去|不去了|不要订|别去|避雷|已(?:经)?[订定]好|已(?:经)?[订定](?:了|房|包厢|包间)|不需要|不定房")
 PRICE = re.compile(r"多少钱|价格|价位|报价|咋收费|怎么收费|低消|最低消费|多少米|人均多少|什么价|费用多少|多钱|怎么卖|什么费用")
 
 
 def direct_intent(content: str, industry: str = "KTV") -> Optional[dict]:
     text = re.sub(r"\s+", "", unicodedata.normalize("NFKC", content))
-    employment = re.search(r"工资|薪资|底薪|薪水|应聘|招不招|求职|在哪(?:里)?上班|在哪工作|还招|招服务员|日结|月薪",text)
-    if employment or SPAM.search(text):
+    if industry.upper()=="KTV" and re.search(r"不用了|取消预[订定约]|取消[订定]房|别联系|不要联系|已经订了别家|不考虑了",text):
+        return dict(intent_level="C",intent_score=5,scene_tags="取消或婉拒",extracted_needs="",ai_reason="已取消或明确婉拒，请勿主动推销")
+    employment = re.search(r"工资|薪资|底薪|薪水|应聘|招不招|求职|在?哪(?:里|儿)?(?:上班|工作)|还招|招服务员|日结|月薪",text)
+    if employment:
+        return dict(intent_level="C", intent_score=8, scene_tags="求职咨询",
+                    extracted_needs="", ai_reason="涉及招聘、工作或薪酬")
+    if SPAM.search(text):
         return dict(intent_level="C", intent_score=8, scene_tags="非消费咨询",
                     extracted_needs="", ai_reason="包含推广、拒绝或已完成预订的表达")
+    if re.fullmatch(r"(?:这家|这里|这个)?(?:环境|服务|音响|位置|包厢|价格|套餐|团购)(?:看起来|确实|感觉)?(?:还可以|挺好|不错|很好|很棒|太贵|便宜|实惠|一般|好差|真好)(?:的|啊|呀|了|呢)*[!。~👍]*",text):
+        return dict(intent_level="C", intent_score=20, scene_tags="评价",
+                    extracted_needs="", ai_reason="只有体验评价，没有提出消费需求")
     if re.search("太贵|价格高|价格贵|位置不错|位置好|价格便宜|价格实惠|有房产", text) and not re.search(r"吗|呢|[?]|多少|怎么|想订", text):
         return dict(intent_level="C", intent_score=25, scene_tags="评价",
                     extracted_needs="", ai_reason="仅评价价格或位置")
@@ -26,18 +34,22 @@ def direct_intent(content: str, industry: str = "KTV") -> Optional[dict]:
     if re.search(r"怎么联系|联系方式|咋联系|电话多少|联系电话|怎么加你|怎么找你|有微信吗|怎么咨询",text):
         hits.append("联系门店")
     if industry.upper()=="KTV":
-        if re.search(r"(?:还|今|明|现在|周|有|订|定|空).{0,10}[大中小]包(?:没|吗|嘛|呢|房|厢|间|可|[?]|$)",text):
+        if re.search(r"定房|定包厢|定包间|空包间",text):
+            hits.append("咨询包厢")
+        elif re.search(r"(?:还|今|明|现在|周|有|订|定|空).{0,10}[大中小]包(?:没|吗|嘛|呢|房|厢|间|可|[?]|$)",text):
             hits.append("咨询包厢")
         if re.search(r"(?:[一二两三四五六七八九十几多]|\d)(?:个)?(?:人|位).{0,8}(?:坐|容纳|能|可以|包|够|挤|行吗)|能坐几|能容纳|能装几个人",text):
             hits.append("咨询容量")
-    if PRICE.search(text):
+    if industry.upper()=="KTV" and re.search(r"(?:今晚|明晚|周末|现在|今天|明天|周[一二三四五六日]).{0,14}(?:还有空吗|还有位吗|有位置吗|能安排吗|能安排不|能留一间吗|还有包吗)",text):
+        hits.append("查档期")
+    if PRICE.search(text) or re.search(r"怎么计费|多少一小时|一小时多少|包厢费|最低多少|怎么算钱",text):
         hits.append("询价")
-    if re.search(r"地址|在哪|哪里|位置|怎么走|定位|导航到", text):
+    if re.search(r"地址|在哪|哪里|(?<!有)位置|怎么走|定位|导航到", text):
         hits.append("问地址")
     bookings, _ = INDUSTRY_TERMS.get(industry.upper(), ((), ()))
     if re.search(r"预[定订约]|可以订|怎么[订定]|能[订定]|想[订定]|怎么买|如何购买", text) or any(k in text for k in bookings):
         hits.append("订房" if industry.upper() == "KTV" else "预约购买")
-    if industry.upper() == "KTV" and re.search(r"有(?:没有)?(?:空|小|中|大)?(?:包厢|包间|房|包房|空位)|满了吗", text):
+    if industry.upper() == "KTV" and re.search(r"有(?:没有)?(?:空|小|中|大)?(?:包厢|包间|房|包房|空位|位置吗)|满了吗", text):
         hits.append("查空房")
     if not hits:
         return None

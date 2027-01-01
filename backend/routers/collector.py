@@ -168,12 +168,57 @@ def local(request:Request,user=Depends(require_admin)):
         raise HTTPException(403,"仅限本机管理员通过 localhost 或 127.0.0.1 操作")
     return user
 
+def open_conversation(uid,profile,name,draft):
+    """Open the official conversation only. Sending stays in the native UI."""
+    display.authorize(uid)
+    if preview_active():raise blocked("preview_active")
+    url="https://www.douyin.com/user/"+profile
+    page=display.navigate(uid,url)
+    note="未找到可用私信按钮，请在主页核对账号及私信权限。"
+    try:
+        button=page.get_by_text("私信",exact=True).filter(visible=True)
+        button.first.wait_for(state="visible",timeout=5500)
+        if (page.url.split("?")[0].rstrip("/")==url and button.count()==1 and
+            detect_page(page) not in ("login","verification","network_error")):
+            button.click(timeout=3000)
+            note="请核对会话对象，再粘贴草稿并在抖音发送。"
+            editor=page.locator('[role="dialog"] [contenteditable="true"]:visible, [data-e2e*="im-"] [contenteditable="true"]:visible, [class*="chat"] [contenteditable="true"]:visible')
+            editor.first.wait_for(state="visible",timeout=3500)
+            if editor.count()==1 and draft and not editor.inner_text().strip() and page.url.split("?")[0].rstrip("/")==url:
+                container=editor.locator('xpath=ancestor::*[@role="dialog" or contains(@class,"chat") or contains(@data-e2e,"im-")]')
+                if name and any(name in el.inner_text().splitlines() for el in container.all()):
+                    editor.fill(draft,timeout=2000)
+                    note="草稿已填入，请核对收件人和内容，在抖音点击发送。"
+    except Exception:
+        pass
+    state=state_payload(detect_page(page),preview_active())
+    state["conversation"]=note
+    return state
+
+
 class Command(BaseModel):
+    lead_id:Optional[int]=Field(None,gt=0)
     text:str=Field("",max_length=2048)
     city_filter:str=Field("",max_length=64)
 
 @router.post("/window/{action}")
 async def window(action:str,cmd:Command,user=Depends(local)):
+    if action=="conversation":
+        if radar.scan_lock.locked():raise HTTPException(409,"正在扫描，请稍后打开私信")
+        async with radar.scan_lock:
+            with radar.SessionLocal() as db:
+                lead=db.get(radar.Lead,cmd.lead_id) if cmd.lead_id else None
+                if (not lead or lead.platform!="douyin" or lead.source_type!="public_video"
+                    or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}",lead.author_id or "")
+                    or lead.author_id in radar.GUESTS or lead.author_id=="self" or lead.status!="pending"
+                    or ((lead.author_id or "").startswith("dy_") and (lead.source_video_url or "").startswith("https://www.douyin.com/video/745000000000000"))):
+                    raise HTTPException(422,"该客户缺少可核对的抖音主页或已被过滤")
+                profile,name=lead.author_id,lead.author_name
+            if await read_status(user.id)!="closed":
+                await check_browser(user.id)
+            result=await screen_call(open_conversation,user.id,profile,name,cmd.text.strip())
+            if for_owner(user.id):result["desktop"]=True
+            return result
     if action not in ("view","open","read","close","status","search"):
         raise HTTPException(404)
     url=target(cmd.text) if action=="open" else ""
@@ -316,6 +361,7 @@ class AutoRequest(BaseModel):
     text:str=Field(min_length=1,max_length=2048)
     mode:str=Field(pattern="^(browser|api)$")
     city_filter:str=Field("",max_length=64)
+    recent_minutes:Optional[Literal[0,5,15,30,60,180,1440]]=None
     minutes:Optional[Literal[5,10,15,30,60]]=None
     task_id:Optional[int]=Field(None,gt=0)
     enabled:bool=True
@@ -352,6 +398,9 @@ async def automate(cmd:AutoRequest,user=Depends(local),db=Depends(get_db)):
                 radar.check_owner(db,task.id,user)
                 if db.get(radar.AutoSource,task.id):
                     raise HTTPException(409,"已有相同目标的采集任务，请在任务列表中编辑")
+        prior=db.get(radar.FreshWindow,task.id) if task else None
+        if cmd.minutes and cmd.recent_minutes is None and prior and 0<prior.minutes<cmd.minutes:
+            raise HTTPException(422,"请同时扩大评论时间范围，避免漏掉两轮之间的评论")
         if cmd.mode=="browser" and cmd.enabled:
             await check_browser(user.id)
         if not task:
@@ -368,6 +417,10 @@ async def automate(cmd:AutoRequest,user=Depends(local),db=Depends(get_db)):
         task.is_active=cmd.enabled
         db.merge(radar.CommentRule(task_id=task.id,terms=cmd.terms.strip()))
         db.merge(radar.AutoSource(task_id=task.id,mode=cmd.mode,owner_id=user.id))
+        if cmd.recent_minutes is not None:
+            if 0<cmd.recent_minutes<(cmd.minutes or radar.scan_interval(db,task.id).total_seconds()/60):
+                raise HTTPException(422,"评论时间范围不能短于检查间隔")
+            db.merge(radar.FreshWindow(task_id=task.id,minutes=cmd.recent_minutes))
         if cmd.minutes is not None:
             db.merge(radar.SchedulePolicy(task_id=task.id,minutes=cmd.minutes))
         option=db.get(radar.WatchPolicy,task.id) or radar.WatchPolicy(task_id=task.id,cursor=0)

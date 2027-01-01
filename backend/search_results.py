@@ -36,7 +36,7 @@ _SNAPSHOT = r"""
   };
   const shown = el => visible(el) || (getComputedStyle(el).display==="contents"
       && [...el.children].some(visible));
-  const links = new Set();
+  const links = new Set(), age = new Map();
   for (const a of document.querySelectorAll('a[href],[role="link"][href]')) {
     const raw=a.getAttribute("href");
     if (!raw || !/\/(?:video|note)\/|[?&]modal_id=/.test(raw) || !shown(a)) continue;
@@ -44,7 +44,17 @@ _SNAPSHOT = r"""
     try { u = new URL(raw,document.baseURI); } catch { continue; }
     if (u.protocol!=="https:" || u.username || u.password || u.port) continue;
     const id = u.searchParams.get("modal_id");
-    links.add(u.origin+u.pathname+(id && /^[0-9]+$/.test(id)?"?modal_id="+id:""));
+    const url=u.origin+u.pathname+(id && /^[0-9]+$/.test(id)?"?modal_id="+id:"");
+    links.add(url);
+    const card=a.closest('[data-e2e*="search-card-video"],[data-e2e="search-result-item"]')||a;
+    for(const el of card.querySelectorAll('time,span,[data-e2e*="time"]')){
+      if(!visible(el)||el.closest('[data-e2e*="desc"],[data-e2e*="comment"]'))continue;
+      const m=(el.innerText||"").trim().match(/^[·•]?\s*(刚刚|(\d{1,3})(秒|分钟|小时)前)$/);
+      if(m){
+        age.set(url,m[1]==="刚刚"?0:Number(m[2])*({"秒":1,"分钟":60,"小时":3600})[m[3]]);
+        break;
+      }
+    }
   }
   const any = selector => [...document.querySelectorAll(selector)].some(visible);
   const cards = any('[data-e2e*="search-card-video"],[data-e2e="search-result-item"],main video,[role="main"] video');
@@ -58,7 +68,7 @@ _SNAPSHOT = r"""
       if (/^\d{1,2}:\d{2}(?::\d{2})?$/.test(label) && visible(el)) return {links:[],cards:true,empty:false,loading};
     }
   }
-  return {links:[...links],cards,empty,loading};
+  return {links:[...links].sort((a,b)=>(age.get(a)??Infinity)-(age.get(b)??Infinity)),cards,empty,loading};
 }
 """
 

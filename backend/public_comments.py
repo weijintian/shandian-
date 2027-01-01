@@ -57,8 +57,6 @@ def visible_rows(page,limit,*,check_page=None,wait_seconds=10,diagnosis=None):
         before=len(items)
         for item in parse_rows(rows,page.title()[:256],limit):
             items[item["author_id"],item["content"]]=item
-            if len(items)>=limit:
-                break
         if items:
             stale=stale+1 if len(items)==before else 0
             rounds+=1
@@ -108,7 +106,11 @@ def visible_rows(page,limit,*,check_page=None,wait_seconds=10,diagnosis=None):
         check_page(page)
     if diagnosis is not None and not items:
         diagnosis["reason"]=reason
-    return list(items.values())
+    return newest(items,limit)
+
+
+def newest(items,limit):
+    return sorted(items.values(),key=lambda row:row.get("commented_at") or "",reverse=True)[:limit]
 
 
 def parse_rows(rows,title,limit):
@@ -157,6 +159,4 @@ def parse_rows(rows,title,limit):
         published=comment_time(label)
         items[uid,body]=dict(author_name=name[:128],author_id=uid,content=body[:4096],source_video_title=title,
             time_label=label,commented_at=published.isoformat()+"Z" if published else "")
-        if len(items)>=limit:
-            break
-    return list(items.values())
+    return newest(items,limit)

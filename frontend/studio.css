@@ -1,0 +1,52 @@
+﻿.vf-grid{display:grid;grid-template-columns:minmax(0,1.45fr) minmax(285px,1fr);gap:20px;align-items:start}
+.vf-grid.hidden,[id^=vf-][hidden]{display:none!important}
+.vf-grid .card{padding:24px;min-width:0}
+.vf-grid h2{font-size:19px;margin:0 0 18px}
+.vf-grid h3,#vf-config h3{font-size:15px;margin:20px 0 10px}
+.vf-tag{border-radius:20px;padding:5px 12px;font-size:12px;background:#edf4ff;color:#1758ce;margin-bottom:16px}
+.vf-grid small,.vf-tip,.vf-source p{font-size:13px;font-weight:400;line-height:1.7;color:#52698b;overflow-wrap:anywhere}
+.vf-grid small{margin-left:6px}
+#vf-count{float:right}
+#aigen-prompt{min-height:136px;line-height:1.7;resize:vertical}
+#vf-presets{display:flex;gap:7px;flex-wrap:wrap;margin:-3px 0 18px}
+#vf-presets button{border:1px solid #cfdef5;border-radius:18px;padding:6px 12px;background:#f5f9ff;color:#154fae;cursor:pointer}
+#vf-presets button:hover{background:#e5efff}
+.vf-row{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+#vf-submit{width:100%;margin:12px 0;font-size:16px;justify-content:center;min-height:44px}
+#vf-drop{display:grid;place-items:center;border:1.5px dashed #9dbef7;border-radius:15px;background:linear-gradient(155deg,#f5f9ff,#eaf2ff);width:100%;min-height:230px;color:#134fae;font:inherit;cursor:pointer;margin-bottom:10px;padding:10px}
+#vf-drop b,#vf-drop small{display:block;margin:12px auto}
+#vf-drop b{font-size:30px;line-height:48px;background:white;border-radius:14px;width:48px;box-shadow:0 4px 18px #12459612}
+#vf-drop:hover{border-color:#175def}
+#vf-image{max-width:100%;max-height:330px;object-fit:contain}
+#vf-config{border-block:1px solid #dae5f4;margin:18px 0;padding-bottom:12px}
+#video-tasks-list video{max-width:100%;display:block}
+#video-tasks-list .vf-tip{white-space:pre-wrap;margin:8px 0}
+#tab-video .subtabs{flex-wrap:wrap}
+@media(max-width:970px){.vf-grid{grid-template-columns:1fr}.vf-source{grid-row:1}#vf-drop{min-height:150px}.vf-grid .card{padding:16px}#tab-video>.flex-between{flex-wrap:wrap;gap:10px}}
+#pic-prompt,#aigen-prompt{min-height:192px;resize:vertical;line-height:1.65}
+#pic-presets,#quick-pics,#vid-pane-library .flex-row,#vid-pane-aigen .flex-row{display:flex;flex-wrap:wrap;gap:8px;margin:12px 0}
+#quick-pics button{padding:2px;cursor:pointer;background:white;border:1px solid #dbe5f5;border-radius:9px;width:22%}
+#quick-pics img{width:100%;height:64px;object-fit:contain}
+#pic-count{float:right}
+#pic-go{width:100%;min-height:44px;justify-content:center}
+.pic-preview{width:100%;display:block;object-fit:contain;max-height:340px;background:#f1f5fb;border-radius:12px;margin:10px 0}
+.pic-entry{padding:12px 0;border-bottom:1px solid #dee6f3;overflow-wrap:anywhere}
+#lib-drop{padding:20px;margin:18px 0;border-radius:12px;background:#f4f8ff;border:1px dashed #adc8f6}
+#lib-drop{text-align:center}
+#lib-drop .flex-row{justify-content:center}
+#lib-kind,#lib-filter{width:140px}
+#lib-search{flex:1;min-width:150px}
+#lib-items{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(285px,100%),1fr));gap:16px}
+#lib-items article{min-width:0;padding:12px;border:1px solid #dbe6f5;border-radius:14px;overflow-wrap:anywhere}
+#lib-items article>*:first-child{width:100%;height:174px;display:block;object-fit:contain;background:#f2f6ff;border-radius:10px;margin-bottom:10px}
+#lib-items a{font-size:13px}
+#video-tasks-list .vf-tip{max-height:140px;overflow:auto}
+#tab-video>.flex-between{flex-wrap:wrap;gap:8px}
+#pic-config{margin-top:16px;padding-top:10px;border-top:1px solid #dae5f4}
+#vf-result{margin-top:16px;padding:16px;background:#f4f8ff;border:1px solid #d8e6ff;border-radius:14px}
+#vf-progress{font-size:14px;color:#184595;line-height:1.65}
+#vf-player{display:block;width:100%;max-height:430px;margin-top:14px;object-fit:contain;border-radius:10px;background:#0a142b}
+#vf-result[data-state="busy"]::after{content:"";display:block;height:4px;border-radius:4px;margin-top:12px;background:linear-gradient(90deg,#d9e8ff,#206aff,#d9e8ff);background-size:200% 100%;animation:video-wait 2s infinite linear}
+#vf-result[data-state="failed"] #vf-progress{color:#a54a16}
+@keyframes video-wait{to{background-position:-200% 0}}
+@media(prefers-reduced-motion:reduce){#vf-result::after{animation:none!important}}

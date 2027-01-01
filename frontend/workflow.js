@@ -121,15 +121,18 @@ function renderTasks() {
       <div class="task-main">
         <div><h3>${escapeHtml(t.target_value)}</h3> <span class="task-flag" data-state="${busy?"scanning":escapeHtml(t.state)}">${busy?"扫描中":t.state==="verification"?blockedTitle(t):taskStates[t.state]||"待确认"}</span></div>
         <p>${channelName(t.platform)} · ${type} · ${escapeHtml(t.city_filter||"未填城市")} · ${mode} · ${escapeHtml(t.owner_name||"共享任务")}</p>
+        ${defaultCity&&t.city_filter&&t.city_filter.replace(/市$/,"")!==defaultCity.replace(/市$/,"")?'<p style="color:#a45100">任务城市与门店（'+escapeHtml(defaultCity)+'）不同，请核对接待范围。</p>':""}
         ${query}
       </div>
       <div class="task-recent">
         <strong>累计 ${Number(t.total_leads)} 条</strong>　${t.auto?`每 ${t.minutes} 分钟`:t.mode?"定时采集未开启":""}
+        <p>${t.recent_minutes?"仅近 "+Number(t.recent_minutes)+" 分钟评论":"全部时间"}</p>
         <p>${escapeHtml(busy?(t.progress||"正在检查作品和评论…"):result)}</p>
         <p>${t.last_attempt_at?'上次检查 '+taskTime(t.last_attempt_at)+'　':''}${t.next_run&&!busy?'下次 '+taskTime(t.next_run):''}</p>
       </div>
       <div class="task-actions flex-row">${actions.join("")}${taskButton("高意向",`taskLeads(${id})`)}</div>
       <details class="task-more" ${expanded.has("watch-"+id)?"open":""}><summary>筛选条件与更多操作</summary>
+        ${t.keywords?.length?'<b>近 7 天搜索表现</b>'+t.keywords.map(k=>`<p>${escapeHtml(k.word)} · ${k.runs} 轮 · 读取 ${k.read} 条 · 一小时内 ${k.fresh} 条 · 新增 ${k.added} 条 · 高意向 ${k.high} 条</p>`).join(""):""}
         <p>评论筛选　${escapeHtml(t.terms||"不限关键词")}</p>
         <div class="flex-row">${more.join("")}</div>
       </details></article>`;
@@ -178,7 +181,8 @@ function resetTaskEditor(task=null) {
   byId("auto-mode").value=task?.mode||"browser";
   byId("auto-mode").querySelector('[value=public]').disabled=!!task;
   byId("auto-city").value=task?.city_filter||defaultCity;
-  byId("auto-minutes").value=String(task?.minutes||10);
+  byId("auto-minutes").value=String(task?.minutes||5);
+  byId("auto-recent").value=String(task?.recent_minutes??60);
   byId("comment-terms").value=task?.terms||"";
   byId("auto-city").readOnly=byId("edge-link").readOnly=!!task?.total_leads;
   byId("task-hint").textContent=task?.total_leads?"已有线索，修改城市或目标请新建任务。仅保存会暂停本任务。":"每轮最多导入 20 条。请只处理已获授权的评论，私信由员工确认发送。";
@@ -201,7 +205,7 @@ function updatePreview(){
   byId("keyword-label").textContent=video?"作品链接":"搜索关键词";
   byId("account-strip").hidden=mode!=="browser"||!isManager();
   byId("manual-tools").hidden=mode!=="browser";
-  byId("auto-minutes").disabled=direct;
+  byId("auto-minutes").disabled=direct;byId("auto-recent").disabled=direct;
   byId("comment-terms").disabled=direct;
   byId("mode-label").textContent=direct?"公开作品":mode==="api"?"授权采集 API":"抖音登录账号";
   byId("source-note").textContent=direct?"仅支持指定公开作品，默认间隔 15 分钟。":mode==="api"?"使用门店配置的授权采集服务。":"使用本人的抖音登录状态，登录验证由本人完成。";
@@ -249,7 +253,7 @@ async function startAuto(enabled,checked=false){
       if(enabled)await api("/api/radar/tasks/"+result.id+"/watch?enabled=true",{method:"POST"});
     }else{
       await api("/api/collector/auto",{method:"POST",body:JSON.stringify({text,kind,mode,city_filter,...(byId("expand-query").checked?{expand:true}:{}),
-        minutes:Number(byId("auto-minutes").value),task_id:editingId,terms:byId("comment-terms").value.trim(),enabled})});
+        minutes:Number(byId("auto-minutes").value),recent_minutes:Number(byId("auto-recent").value),task_id:editingId,terms:byId("comment-terms").value.trim(),enabled})});
     }
     showTasks();
     taskFeedback(enabled?"已启动，等待第一次检查。可在任务卡片查看结果。":"已保存，任务未启动。");

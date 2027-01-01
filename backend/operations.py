@@ -51,11 +51,27 @@ def visible(user):
     return and_(real,or_(Lead.assigned_to_id.is_(None),Lead.assigned_to_id==user.id))
 
 
-def rotation(text,option):
+def keyword_stats(db,task=None):
+    q=db.query(ScanMetric.task_id,ScanMetric.query,func.count(ScanMetric.id),
+        func.sum(ScanMetric.read),func.sum(ScanMetric.fresh),func.sum(ScanMetric.added),func.sum(ScanMetric.high)
+        ).filter(ScanMetric.at>=datetime.utcnow()-timedelta(days=7),ScanMetric.query!="")
+    if task is not None:q=q.filter(ScanMetric.task_id==task)
+    result={}
+    for tid,word,n,read,fresh,added,high in q.group_by(ScanMetric.task_id,ScanMetric.query):
+        result.setdefault(tid,[]).append(dict(word=word,runs=n,read=read or 0,fresh=fresh or 0,added=added or 0,high=high or 0))
+    for rows in result.values():
+        rows.sort(key=lambda r:(r["high"]/(r["runs"]+2),r["added"]/(r["runs"]+2),r["fresh"]/(r["read"]+10)),reverse=True)
+    return result
+
+
+def rotation(text,option,stats=()):
     if not option or not option.expand:return text
     words=("","推荐","生日聚会","包厢","团建") if "ktv" in text.casefold() else ("","推荐","价格","预约")
-    suffix=words[option.cursor%len(words)]
-    return text if not suffix or suffix in text else text+" "+suffix
+    candidates=list(dict.fromkeys(text if not w or w in text else text+" "+w for w in words))
+    # Reserve a bonus turn for a proven query without starving other terms.
+    index=option.cursor%(len(candidates)+1)
+    if index<len(candidates):return candidates[index]
+    return next((r["word"] for r in stats if r["word"] in candidates and r["runs"]>=2 and r["high"]),text)
 
 
 def choose(links,visited):
@@ -66,7 +82,10 @@ def choose(links,visited):
     old=sorted(visited,key=lambda url:visited[url])
     featured=getattr(visited,"featured",[])
     picks=[]
-    for url in unseen[:1]+featured[:1]+old[:1]+unseen[1:]+old[1:]:
+    picks_order=unseen[:1]+featured[:1]+old[:1]+unseen[1:]+old[1:]
+    if getattr(visited,"stale",False) and unseen:
+        picks_order=unseen+old
+    for url in picks_order:
         if url not in picks:picks.append(url)
         if len(picks)==3:break
     return picks
