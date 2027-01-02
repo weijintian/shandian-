@@ -12,7 +12,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from backend.auth import get_current_user, require_admin
 from backend.database import SessionLocal
 from backend.desktop import for_owner
-from backend.embedded import display, WIDTH, HEIGHT, allowed
+from backend.embedded import display, WIDTH, HEIGHT, allowed, native_chrome
 from backend.routers.collector import worker
 
 router = APIRouter(prefix="/api/collector")
@@ -22,7 +22,7 @@ TICKET_LIFETIME = 20
 
 class Pointer(BaseModel):
     model_config = ConfigDict(strict=True, extra="forbid")
-    kind: Literal["click","down","move","up","cancel","wheel","hover"]
+    kind: Literal["click","down","move","up","cancel","wheel","hover","focus"]
     page: int = Field(ge=1)
     receipt: int = Field(default=0,ge=0,le=2147483647)
     x: int = Field(ge=0,lt=WIDTH)
@@ -96,7 +96,7 @@ class Preview:
         page=display.current(self.uid)
         if not page or not allowed(page.url):
             raise HTTPException(409,"请先打开抖音登录窗口。")
-        page.bring_to_front()
+        if not native_chrome():page.bring_to_front()
         display.ticket=None
         display.preview=self
         self.update_page(page)
@@ -162,10 +162,18 @@ class Preview:
         if cmd.kind=="cancel":
             self.release_mouse()
             return
+        if native_chrome():
+            if cmd.kind!="focus" or cmd.page!=self.version:return False
+            page.bring_to_front()
+            return True
         if cmd.page!=self.version or not self.last_frame or time.monotonic()-self.last_frame>8:
             self.release_mouse()
             return False
         self.last_input=time.monotonic()
+        if cmd.kind=="focus":
+            if not native_chrome() or self.down:return False
+            page.bring_to_front()
+            return True
         point=(cmd.x,cmd.y)
         if cmd.kind in ("click","up"):
             self.receipt=cmd.receipt
@@ -357,19 +365,25 @@ async def stream(ws,preview,token):
             for _ in range(min(6,len(events))):
                 cmd=events.popleft()
                 applied=await loop.run_in_executor(worker,preview.apply,cmd)
-                if cmd.receipt and cmd.kind in ("click","up"):
+                if cmd.receipt and cmd.kind in ("click","up","focus"):
                     await ws.send_json({"receipt":cmd.receipt,"applied":applied is True})
                 delay=.015 if cmd.kind in ("click","up") else .05
                 next_frame=min(next_frame,time.monotonic()+delay)
             now=time.monotonic()
-            if outstanding<2 and now>=next_frame:
+            if native_chrome():
+                # Hold the exclusive viewer lease without capturing the user's window.
+                if preview.version!=version:
+                    version=preview.version
+                    await ws.send_json({"page":version,"nativeOnly":True})
+                next_frame=now+.45
+            elif outstanding<2 and now>=next_frame:
                 frame=await loop.run_in_executor(worker,preview.frame)
                 if not frame:
                     continue
                 current,image=frame
                 if current!=version:
                     version=current
-                    await ws.send_json({"page":version})
+                    await ws.send_json({"page":version,**({"native":True} if native_chrome() else {})})
                 if not outstanding:
                     last_ack=time.monotonic()
                 outstanding+=1

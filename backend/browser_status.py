@@ -83,7 +83,7 @@ _VISIBLE_STATE = r"""
   const challenge = /请完成下列验证|请完成安全验证|请先完成验证|请进行安全验证|请完成以下验证|拖动滑块|滑动滑块|向右滑动完成验证|拖动下方滑块|完成验证后|^安全验证$|^验证中心$/;
   if (!document.body) return "unknown";
   const title = clean(document.title);
-  if (identityTitle.test(title) || /安全验证|验证中心|抖音验证|人机验证/.test(title)) return "verification";
+  if (title === '验证码中间页' || identityTitle.test(title) || /安全验证|验证中心|抖音验证|人机验证/.test(title)) return "verification";
   let needLogin = false, failed = false, account = false;
   const accountAction = /^(退出登录|退出账号|切换账号|编辑资料|编辑个人资料|编辑个人信息)$/;
   const control = 'button,[role="button"],[role="menuitem"],[role="link"],a[href]';
@@ -145,6 +145,17 @@ _VISIBLE_STATE = r"""
   }
   if (failed) return "network_error";
   if (needLogin) return "login";
+  if ((searchPage || selfPage) && !account) {
+    // Only read navigation labels. Never use the avatar or page title as proof.
+    const labels=new Set();
+    for(const el of document.querySelectorAll('nav a,aside a,[role="navigation"] a,[data-e2e*="navigation"] a,a[href^="/user/self"],a[href^="/friend"],a[href^="/follow"],[data-e2e*="navigation"] [role="button"]')){
+      if(fromUser(el)||el.closest(prose)||!visible(el))continue;
+      const label=clean(el.innerText);
+      if(/^我的$/.test(label)&&el.pathname==="/user/self"&&el.origin===location.origin)labels.add("self");
+      if(/^(朋友|关注)[1-9]\d*\+?$/.test(label)&&el.origin===location.origin&&/^\/(friend|follow)/.test(el.pathname))labels.add(label.slice(0,2));
+    }
+    if(labels.has("self")&&labels.has("朋友")&&labels.has("关注"))account=true;
+  }
   return account || (personalLink && unread) || (saveLogin && sections.size >= 2) ? "logged_in" : "unknown";
 }
 """

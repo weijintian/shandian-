@@ -26,6 +26,50 @@ class ScanMetric(Base):
     query=Column(String(160))
 
 
+class WorkVolume(Base):
+    __tablename__="work_volume"
+    task_id=Column(Integer,primary_key=True)
+    url=Column(String(512),primary_key=True)
+    checked=Column(DateTime,index=True)
+    total=Column(Integer,nullable=False)
+    hourly=Column(Integer,nullable=False)
+
+
+def rank_activity(activity, volumes, now):
+    # Compare recent engagement first. Counts are visible samples, not platform totals.
+    def score(a):
+        sample=volumes.get(a.url)
+        hourly=sample.hourly if sample and sample.checked>=now-timedelta(hours=1) else 0
+        age=(now-a.newest).total_seconds()/60
+        return (age//15, a.quiet, -hourly, -(sample.total if sample else 0), a.checked)
+    candidates=[a for a in activity if a.newest and now-timedelta(hours=24)<=a.newest<=now
+                and a.quiet<2 and a.checked<=now-timedelta(minutes=5)]
+    return [a.url for a in sorted(candidates,key=score)]
+
+
+class WorkActivity(Base):
+    __tablename__="work_activity"
+    task_id=Column(Integer,primary_key=True)
+    url=Column(String(512),primary_key=True)
+    checked=Column(DateTime,index=True)
+    newest=Column(DateTime)
+    quiet=Column(Integer,default=0)
+
+
+class ScanDuration(Base):
+    __tablename__="scan_duration"
+    metric=Column(Integer,primary_key=True)
+    seconds=Column(Integer)
+
+
+class Acquisition(Base):
+    __tablename__="scan_acquisition"
+    lead_id=Column(Integer,primary_key=True)
+    task_id=Column(Integer,index=True)
+    word=Column(String(160))
+    at=Column(DateTime,index=True,default=datetime.utcnow)
+
+
 class WatchPolicy(Base):
     __tablename__="watch_options"
     task_id=Column(Integer,primary_key=True)
@@ -59,7 +103,14 @@ def keyword_stats(db,task=None):
     result={}
     for tid,word,n,read,fresh,added,high in q.group_by(ScanMetric.task_id,ScanMetric.query):
         result.setdefault(tid,[]).append(dict(word=word,runs=n,read=read or 0,fresh=fresh or 0,added=added or 0,high=high or 0))
-    for rows in result.values():
+    conversions={(tid,word):(count,won) for tid,word,count,won in db.query(
+        Acquisition.task_id,Acquisition.word,func.count(Acquisition.lead_id),
+        func.count(Acquisition.lead_id).filter(Lead.status=="won")).join(Lead,Lead.id==Acquisition.lead_id).filter(
+            Acquisition.at>=datetime.utcnow()-timedelta(days=7),Lead.status!="invalid").group_by(Acquisition.task_id,Acquisition.word)}
+    for tid,rows in result.items():
+        for row in rows:
+            customers,won=conversions.get((tid,row["word"]),(0,0))
+            row.update(customers=customers,won=won,rate=round(100*won/customers,1) if customers else None)
         rows.sort(key=lambda r:(r["high"]/(r["runs"]+2),r["added"]/(r["runs"]+2),r["fresh"]/(r["read"]+10)),reverse=True)
     return result
 
@@ -68,6 +119,11 @@ def rotation(text,option,stats=()):
     if not option or not option.expand:return text
     words=("","推荐","生日聚会","包厢","团建") if "ktv" in text.casefold() else ("","推荐","价格","预约")
     candidates=list(dict.fromkeys(text if not w or w in text else text+" "+w for w in words))
+    if text.lower().replace(" ","").replace("天津市","天津")=="天津ktv":
+        candidates.insert(5,None)
+        candidates.extend(["天津 塘沽 KTV","天津 滨海新区 KTV","天津 开发区 KTV"])
+        if option.cursor%len(candidates)!=5:return candidates[option.cursor%len(candidates)]
+        return next((r["word"] for r in stats if r["word"] in candidates and r["runs"]>=2 and r["high"]),text)
     # Reserve a bonus turn for a proven query without starving other terms.
     index=option.cursor%(len(candidates)+1)
     if index<len(candidates):return candidates[index]
@@ -89,6 +145,27 @@ def choose(links,visited):
         if url not in picks:picks.append(url)
         if len(picks)==3:break
     return picks
+
+
+def prioritize(links,recent,visited):
+    blocked=getattr(visited,"cooling",set())
+    warm=getattr(visited,"active",[])
+    eligible=[u for u in links if u not in blocked]
+    fresh=[u for u in recent if u in eligible]
+    fresh=[u for u in fresh if u not in visited]+sorted((u for u in fresh if u in visited),key=visited.get)
+    pool=list(dict.fromkeys(fresh[:2]+warm[:1]+fresh+choose(eligible,visited)+eligible))
+    limit=10 if getattr(visited,"expanded_trial",False) else 3
+    if limit>3:
+        pool=list(dict.fromkeys(fresh+warm[:1]+[u for u in eligible if u not in visited]+eligible))
+    # Reserve one discovery slot and up to two active works, even on older posts.
+    active=[u for u in warm if u not in blocked]
+    unseen=[u for u in fresh+eligible if u not in visited]
+    if active:
+        discovery=2 if len(active)==1 or getattr(visited,"stale",False) else 1
+        pool=list(dict.fromkeys(unseen[:discovery]+active[:2]+pool))
+    chosen=[u for u in pool if u not in blocked][:limit]
+    # When all candidates are quiet, sample just one instead of reopening three.
+    return chosen or sorted(links,key=lambda u:visited.get(u,""))[:1]
 
 
 class History(dict):

@@ -10,6 +10,9 @@ from backend.desktop import Desktop, for_owner
 
 WIDTH,HEIGHT=1280,800
 
+def native_chrome():
+    return os.name=="nt" and os.environ.get("WORKBENCH_NATIVE_CHROME")=="1"
+
 def allowed(url):
     u=urlsplit(url)
     return u.scheme=="https" and (u.hostname=="douyin.com" or (u.hostname or "").endswith(".douyin.com") or u.hostname in ("www.iesdouyin.com","iesdouyin.com"))
@@ -111,6 +114,10 @@ class Display:
         folder.mkdir(parents=True,exist_ok=True)
         try:
             options={"headless":True,"viewport":{"width":WIDTH,"height":HEIGHT},"args":["--mute-audio"]}
+            if native_chrome():
+                options.pop("viewport")
+                options.update(headless=False,no_viewport=True,args=["--mute-audio","--window-size=1320,940",
+                    "--no-first-run","--no-default-browser-check"])
             if for_owner(uid):
                 self.desktop=Desktop(DATA_DIR)
                 options={"headless":False,"no_viewport":True,"env":self.desktop.start(),
@@ -155,13 +162,44 @@ class Display:
         p.on("framenavigated", follow)
         follow(p.main_frame)
 
+    def scan_tab(self,uid):
+        ctx=self.ensure(uid)
+        if not native_chrome() or self.desktop:
+            return ctx.new_page()
+        # Use Chrome's standard background tab disposition. Never adopt a user tab.
+        anchor=self.current(uid)
+        if not anchor:raise HTTPException(409,"请重新打开采集浏览器")
+        session=ctx.new_cdp_session(anchor)
+        target=None
+        before=set(ctx.pages)
+        try:
+            target=session.send("Target.createTarget",{"url":"about:blank","background":True})["targetId"]
+            deadline=time.monotonic()+5
+            while time.monotonic()<deadline:
+                for page in ctx.pages:
+                    if page in before or page.is_closed():continue
+                    probe=ctx.new_cdp_session(page)
+                    try:
+                        if probe.send("Target.getTargetInfo")["targetInfo"]["targetId"]==target:
+                            target=None
+                            return page
+                    finally:
+                        probe.detach()
+                anchor.wait_for_timeout(40)
+            raise HTTPException(409,"后台标签未就绪，请检查采集窗口")
+        finally:
+            try:
+                if target:session.send("Target.closeTarget",{"targetId":target})
+            finally:
+                session.detach()
+
     def focus(self,p):
         if self.attention and self.attention!=p and not self.attention.is_closed():
             self.attention.close()
         self.attention=p
         self.page=p
         self.ticket=None
-        p.bring_to_front()
+        if not native_chrome():p.bring_to_front()
 
     def current(self,uid,*,active=False):
         self.authorize(uid)

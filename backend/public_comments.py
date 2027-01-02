@@ -48,26 +48,48 @@ def visible_rows(page,limit,*,check_page=None,wait_seconds=10,diagnosis=None):
     items={}
     deadline=time.monotonic()+wait_seconds
     opened=scrolled=False
+    sorted_once=False
     empty_since=None
     stale=rounds=0
     reason="评论区未加载"
     while True:
         if check_page:
             check_page(page)
+        if not sorted_once and rows.count():
+            sorted_once=True
+            # Only the official comment toolbar, never a comment, caption or global search control.
+            sort=page.locator('[data-e2e="comment-sort"] :is(button,[role="tab"],[role="option"]):visible,[data-e2e="comment-header"] :is(button,[role="tab"]):visible').filter(has_text=re.compile(r"^\s*(最新|按时间排序|最新发布)\s*$"))
+            if sort.count()==1 and sort.get_attribute("aria-selected")!="true":
+                try:
+                    sort.click(timeout=1200)
+                    page.wait_for_timeout(650)
+                    continue
+                except PlaywrightTimeout:
+                    pass
         before=len(items)
         for item in parse_rows(rows,page.title()[:256],limit):
             items[item["author_id"],item["content"]]=item
         if items:
             stale=stale+1 if len(items)==before else 0
             rounds+=1
-            if len(items)>=limit or stale>=2 or rounds>=8 or empty.is_visible():
+            if (len(items)>=limit and rounds>=2) or stale>=2 or rounds>=(18 if limit>=50 else 8) or empty.is_visible():
                 break
             last=rows.last if rows.count() else heading
             if last.is_visible():
                 try:
-                    last.scroll_into_view_if_needed(timeout=1800)
-                    last.hover(timeout=1500)
-                    page.mouse.wheel(0,520)
+                    # A wheel event over a finished list can advance the video feed.
+                    moved=last.evaluate("""el=>{
+                        for(let p=el.parentElement;p && p!==document.body && p!==document.documentElement;p=p.parentElement){
+                            if(!/^(auto|scroll|overlay)$/.test(getComputedStyle(p).overflowY))continue;
+                            if(p.scrollHeight<=p.clientHeight)continue;
+                            if(p.querySelector("video"))return false;
+                            const before=p.scrollTop;
+                            p.scrollTop+=Math.min(520,p.clientHeight);
+                            return p.scrollTop>before;
+                        }
+                        return false;
+                    }""",timeout=1800)
+                    if not moved and rounds>=2:break
                 except PlaywrightTimeout:
                     pass
         else:
@@ -101,7 +123,7 @@ def visible_rows(page,limit,*,check_page=None,wait_seconds=10,diagnosis=None):
                         reason="展开后未显示评论"
                     except PlaywrightTimeout:
                         pass
-        page.wait_for_timeout(950)
+        page.wait_for_timeout(550 if items else 950)
     if check_page:
         check_page(page)
     if diagnosis is not None and not items:

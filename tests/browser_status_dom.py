@@ -65,6 +65,7 @@ def main():
         ('<title>抖音安全验证</title><button>立即登录</button>', "verification"),
         ('<nav>消息</nav><p>登录后查看评论</p><p>请完成下列验证</p>', "verification"),
         ('<h2>身份验证</h2><button>登录</button>', "verification"),
+        ('<title>验证码中间页</title>'+menu,"verification"),
         ('<title>身份验证 - 抖音</title><button>验证码登录</button>', "verification"),
         ('<button>验证码登录</button><button>接收短信验证码</button>', "verification"),
         ('<span>扫码登录</span><button>发送短信验证</button>', "verification"),
@@ -187,7 +188,8 @@ def main():
             page.route("**/*", lambda route:route.fulfill(content_type="text/html", body="<body></body>"))
             page.goto("https://www.douyin.com/search/ktv")
             nav='<nav><a href="/user/self">我的</a><button>朋友<span>10</span></button></nav>'
-            for html,expected in [(nav,"logged_in"),(nav+login,"login"),(nav+notice,"verification"),
+            badges='<nav><a href="/user/self">我的</a><a href="/friend">朋友 22</a><a href="/follow">关注 99+</a></nav>'
+            for html,expected in [(badges,"logged_in"),(badges+notice,"verification"),(badges+login,"login"),("<article>"+badges+"</article>","unknown"),(nav,"logged_in"),(nav+login,"login"),(nav+notice,"verification"),
                                   (nav.replace("10",""),"unknown"),("<article>"+nav+"</article>","unknown")]:
                 page.set_content(html)
                 assert visible_page_state(page)==expected,html

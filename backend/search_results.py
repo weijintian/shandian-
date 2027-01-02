@@ -36,7 +36,7 @@ _SNAPSHOT = r"""
   };
   const shown = el => visible(el) || (getComputedStyle(el).display==="contents"
       && [...el.children].some(visible));
-  const links = new Set(), age = new Map();
+  const links = new Set(), age = new Map(), dates = [];
   for (const a of document.querySelectorAll('a[href],[role="link"][href]')) {
     const raw=a.getAttribute("href");
     if (!raw || !/\/(?:video|note)\/|[?&]modal_id=/.test(raw) || !shown(a)) continue;
@@ -46,12 +46,14 @@ _SNAPSHOT = r"""
     const id = u.searchParams.get("modal_id");
     const url=u.origin+u.pathname+(id && /^[0-9]+$/.test(id)?"?modal_id="+id:"");
     links.add(url);
-    const card=a.closest('[data-e2e*="search-card-video"],[data-e2e="search-result-item"]')||a;
-    for(const el of card.querySelectorAll('time,span,[data-e2e*="time"]')){
+    const card=a.closest('[data-e2e*="search-card-video"],[data-e2e="search-result-item"],li,article')||a;
+    for(const el of card.querySelectorAll('time,span,div,[data-e2e*="time"]')){
       if(!visible(el)||el.closest('[data-e2e*="desc"],[data-e2e*="comment"]'))continue;
-      const m=(el.innerText||"").trim().match(/^[·•]?\s*(刚刚|(\d{1,3})(秒|分钟|小时)前)$/);
+      if(el.childElementCount>1)continue;
+      const m=(el.innerText||"").trim().match(/^[·•]?\s*(?:发布于\s*)?(刚刚|(\d{1,4})(秒|分钟|小时|天|周|个月|月|年)前|[今昨]天(?:\s*\d{1,2}:\d{2})?|(?:\d{4}[-年])?\d{1,2}[-月]\d{1,2}日?(?:\s+\d{1,2}:\d{2})?)$/);
       if(m){
-        age.set(url,m[1]==="刚刚"?0:Number(m[2])*({"秒":1,"分钟":60,"小时":3600})[m[3]]);
+        dates.push([url,m[1]]);
+        if(m[1]==="刚刚"||["秒","分钟","小时"].includes(m[3]))age.set(url,m[1]==="刚刚"?0:Number(m[2])*({"秒":1,"分钟":60,"小时":3600})[m[3]]);
         break;
       }
     }
@@ -68,7 +70,7 @@ _SNAPSHOT = r"""
       if (/^\d{1,2}:\d{2}(?::\d{2})?$/.test(label) && visible(el)) return {links:[],cards:true,empty:false,loading};
     }
   }
-  return {links:[...links].sort((a,b)=>(age.get(a)??Infinity)-(age.get(b)??Infinity)),cards,empty,loading};
+  return {dates,links:[...links].sort((a,b)=>(age.get(a)??Infinity)-(age.get(b)??Infinity)),cards,empty,loading};
 }
 """
 
@@ -78,6 +80,9 @@ class SearchResult:
     links: tuple[str, ...]
     elapsed: float
     reason: str
+    recent: tuple[str,...]=()
+    dated: int=0
+    sorted_latest: bool=False
 
     def summary(self):
         return {"count": len(self.links), "seconds": self.elapsed, "reason": self.reason,
@@ -93,6 +98,49 @@ SEARCH_MESSAGES = {
 }
 
 
+def rank_visible(links,dates,now):
+    from backend.comment_time import comment_time
+    from datetime import timedelta,datetime
+    known={}
+    for raw,label in dates:
+        key=work_url(raw)
+        if key not in links:continue
+        if label in ("今天","昨天"):label+=" 00:00"
+        stamp=comment_time(label,now)
+        if stamp:known[key]=stamp
+    ordered=sorted(links,key=lambda k:known.get(k,datetime.min),reverse=True)
+    recent=tuple(k for k in ordered if k in known and known[k]>=now-timedelta(days=3))
+    # Keep undated cards in the pool ahead of confirmed old works.
+    return tuple([*recent,*[k for k in ordered if k not in known],*[k for k in ordered if k in known and k not in recent]]),recent,len(known)
+
+
+def select_latest(tab,check_page):
+    # Only use the labeled search filter and its visible sort group.
+    from playwright.sync_api import TimeoutError as PlaywrightTimeout
+    try:
+        button=tab.get_by_text("筛选",exact=True).and_(tab.locator(":visible"))
+        if button.count()!=1:return False
+        if button.evaluate("""e=>!!e.closest('article,li,[data-e2e*="comment"],[data-e2e*="search-card"]')"""):return False
+        button.hover(timeout=1200)
+        tab.wait_for_timeout(350)
+        group=tab.locator("div:visible,section:visible").filter(has=tab.get_by_text("综合排序",exact=True)).filter(has=tab.get_by_text("最新发布",exact=True))
+        if not group.count():
+            button.click(timeout=1000)
+            tab.wait_for_timeout(400)
+        check_page(tab)
+        if not group.count():return False
+        block=group.last
+        if not block.evaluate("""e=>e.innerText.length<450 && !e.querySelector('video,article') && !e.closest('article,[data-e2e*="comment"]')"""):return False
+        option=block.get_by_text("最新发布",exact=True)
+        if option.count()!=1:return False
+        option.click(timeout=1500)
+        tab.wait_for_timeout(950)
+        check_page(tab)
+        return True
+    except PlaywrightTimeout:
+        return False
+
+
 def wait_for_results(tab, check_page):
     """Wait for useful results, not a fixed number of seconds after navigation."""
     start = time.monotonic()
@@ -101,6 +149,13 @@ def wait_for_results(tab, check_page):
     reason = "unknown"
     links = ()
     previous = ()
+    from datetime import datetime
+    collected={}
+    dates=[]
+    recent=()
+    dated=0
+    advanced=False
+    attempted=latest=False
     while True:
         check_page(tab)
         url = urlsplit(tab.url)
@@ -113,8 +168,24 @@ def wait_for_results(tab, check_page):
         now = time.monotonic()
         if links:
             reason = "ready"
-            if len(links) >= 3 or links == previous:
+            if not attempted:
+                attempted=True
+                latest=select_latest(tab,check_page) if hasattr(tab,"get_by_text") else False
+                if latest:continue
+            collected.update(dict.fromkeys(links))
+            dates.extend(snapshot.get("dates",[]))
+            ranked,recent,dated=rank_visible(collected,dates,datetime.utcnow())
+            if len(recent)>=3 or advanced or (links==previous and len(collected)>=3):
+                if not advanced and len(recent)<3:
+                    advanced=True
+                    tab.mouse.wheel(0,640)
+                    tab.wait_for_timeout(650)
+                    continue
+                links=ranked
                 break
+            if links==previous:links=ranked;break
+        elif advanced and collected:
+            break
         elif snapshot["cards"]:
             reason = "no_links"
         elif snapshot["loading"]:
@@ -135,4 +206,7 @@ def wait_for_results(tab, check_page):
         tab.wait_for_timeout(min(1200, max(1, int((deadline - now) * 1000))))
     # A late verification dialog takes precedence over any links already seen.
     check_page(tab)
-    return SearchResult(links, round(time.monotonic() - start, 1), reason)
+    if collected and reason!="redirect":
+        links, recent, dated=rank_visible(collected,dates,datetime.utcnow())
+        reason="ready"
+    return SearchResult(links, round(time.monotonic() - start, 1), reason,recent,dated,latest)

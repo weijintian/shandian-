@@ -132,8 +132,9 @@ function renderTasks() {
       </div>
       <div class="task-actions flex-row">${actions.join("")}${taskButton("高意向",`taskLeads(${id})`)}</div>
       <details class="task-more" ${expanded.has("watch-"+id)?"open":""}><summary>筛选条件与更多操作</summary>
-        ${t.keywords?.length?'<b>近 7 天搜索表现</b>'+t.keywords.map(k=>`<p>${escapeHtml(k.word)} · ${k.runs} 轮 · 读取 ${k.read} 条 · 一小时内 ${k.fresh} 条 · 新增 ${k.added} 条 · 高意向 ${k.high} 条</p>`).join(""):""}
-        <p>评论筛选　${escapeHtml(t.terms||"不限关键词")}</p>
+        ${t.keywords?.length?'<b>近 7 天搜索表现</b><p>转化率按升级后首次识别为 A/B 的有账号客户计算，剔除无效客户，按首次命中词归属。</p>'+t.keywords.map(k=>`<p>${escapeHtml(k.word)} · ${k.runs} 轮 · 读取 ${k.read} 条 · 一小时内 ${k.fresh} 条 · 新增 ${k.added} 条 · 高意向 ${k.high} 条 · 新客 ${k.customers} 人 · 成交 ${k.won} 人（${k.rate==null?"暂无转化数据":k.rate+"%"}）</p>`).join(""):""}
+        ${t.mode==="browser"&&t.task_type==="keyword"?"<p>手动扫描最多检查 10 部，定时每轮最多 3 部，每部最多读取 50 条评论。近期无新评论的作品会减少复查。</p>":""}
+        <p>评论筛选　${t.terms?.length>90?escapeHtml(t.terms.slice(0,70))+"… 共 "+t.terms.split(/[,，、;；\n]+/).length+" 个，编辑时可查看":escapeHtml(t.terms||"不限关键词")}</p>
         <div class="flex-row">${more.join("")}</div>
       </details></article>`;
   }).join("");
@@ -172,6 +173,18 @@ async function takeoverTask(id) {
     showToast("已接管并暂停，请核对城市和关键词，再使用自己的账号登录。");
   }catch(e){showToast(e.message);await loadRadarTasks()}
 }
+async function addPreset(group){
+  const el=byId("comment-terms"),id=editingId;
+  try{
+    const data=await api("/api/radar/ktv-keywords");
+    if(id!==editingId||el.disabled)return;
+    const before=el.value.split(/[,，、;；\n]+/).map(w=>w.trim()).filter(Boolean);
+    const words=[...new Set([...before,...(group==="all"?[...data.sales,...data.jobs]:data[group])])];
+    if(words.join("，").length>el.maxLength)return showToast("关键词超过 4096 字，请精简");
+    el.value=words.join("，");
+    showToast("已合并为 "+words.length+" 个关键词，保存任务后生效");
+  }catch(e){showToast(e.message)}
+}
 function resetTaskEditor(task=null) {
   editingId=task?.id||null;
   byId("expand-query").checked=!!task?.expand;
@@ -185,7 +198,7 @@ function resetTaskEditor(task=null) {
   byId("auto-recent").value=String(task?.recent_minutes??60);
   byId("comment-terms").value=task?.terms||"";
   byId("auto-city").readOnly=byId("edge-link").readOnly=!!task?.total_leads;
-  byId("task-hint").textContent=task?.total_leads?"已有线索，修改城市或目标请新建任务。仅保存会暂停本任务。":"每轮最多导入 20 条。请只处理已获授权的评论，私信由员工确认发送。";
+  byId("task-hint").textContent=task?.total_leads?"已有线索，修改城市或目标请新建任务。仅保存会暂停本任务。":"扫描每轮最多新增 50 条。请只处理已获授权的评论，私信由员工确认发送。";
   chooseKind(task?.task_type||"keyword",task?.target_value||"");
 }
 function chooseKind(kind,value=""){
@@ -206,7 +219,7 @@ function updatePreview(){
   byId("account-strip").hidden=mode!=="browser"||!isManager();
   byId("manual-tools").hidden=mode!=="browser";
   byId("auto-minutes").disabled=direct;byId("auto-recent").disabled=direct;
-  byId("comment-terms").disabled=direct;
+  byId("comment-terms").disabled=direct;byId("ktv-presets").hidden=direct;
   byId("mode-label").textContent=direct?"公开作品":mode==="api"?"授权采集 API":"抖音登录账号";
   byId("source-note").textContent=direct?"仅支持指定公开作品，默认间隔 15 分钟。":mode==="api"?"使用门店配置的授权采集服务。":"使用本人的抖音登录状态，登录验证由本人完成。";
   updateStartLabel();

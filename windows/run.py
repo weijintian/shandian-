@@ -5,6 +5,7 @@ import sys
 import os
 root=Path(__file__).resolve().parents[1]
 os.chdir(root)
+os.environ["WORKBENCH_NATIVE_CHROME"]="1"
 sys.path.insert(0,str(root))
 if not (root/'.env').is_file():
     raise SystemExit('Run setup first')

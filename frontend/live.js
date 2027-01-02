@@ -104,7 +104,7 @@ function blockedTitle(t){
 function blockedDetail(t){
   if(!t.can_manage)return "此任务使用其他管理员的账号。"+(t.can_takeover?"接管后请用自己的账号登录。":"请联系任务负责人。");
   if(t.mode==="browser"){
-    if(loginState==="logged_in")return "账号已确认。试跑只检查一次，恢复定时采集后才会按间隔继续。";
+    if(loginState==="logged_in")return t.block_reason==="verification"?"账号已登录。上次搜索遇到验证，任务仍暂停，可先试跑一次。":"账号已确认。试跑只检查一次，恢复定时采集后才会按间隔继续。";
     if(loginState==="unknown")return "任务已暂停。请在抖音个人主页确认登录后再恢复。";
     if(loginState==="verification")return "本次检查仍需本人在抖音完成安全验证。";
     return loginStates[loginState][1];
@@ -146,6 +146,9 @@ function applyLoginState(data){
   byId("login-guide").textContent=state==="logged_in"&&afterLogin?
     "登录已确认。点击下方按钮继续"+(afterLogin.task?"「"+afterLogin.task.target_value+"」":"当前任务")+"。":
     state==="verification"?hint:data.hint||hint;
+  if(!byId("native-help").hidden&&["login","verification"].includes(state)){
+    byId("login-guide").textContent="请点击“切到本机 Chrome”查看待处理页面，完成后重新检查。工作台不会自动切换标签页。";
+  }
   if(desktopMode){
     if(!desktopConnected){
       if(!streamSocket)byId("login-guide").textContent="正在用当前管理员账号连接桌面…";
@@ -376,9 +379,15 @@ function inputNote(message,warning=false){
   label.textContent=message;
   label.classList.toggle("warning",warning);
 }
+let focusReceipt=0;
+document.getElementById("native-focus").onclick=()=>{
+  if(!screenPage||(screenImage.hidden&&byId("native-help").hidden))return inputNote("画面未就绪，请重新连接",true);
+  focusReceipt=receipt+1;
+  sendPointer("focus",{x:0,y:0});
+};
 function sendPointer(kind,point,wheel=0){
   if(desktopMode)return;
-  const confirm=kind==="click"||kind==="up";
+  const confirm=kind==="click"||kind==="up"||kind==="focus";
   if(!screenPage||!point||streamSocket?.readyState!==WebSocket.OPEN){
     if(confirm)inputNote("连接未就绪，请重新连接",true);
     return;
@@ -391,6 +400,7 @@ function sendPointer(kind,point,wheel=0){
     receiptTimeout=setTimeout(()=>{
       if(waitingReceipt===cmd.receipt)inputNote("未收到回执，请先核对画面",true);
     },3000);
+    if(kind==="focus"){streamSocket.send(JSON.stringify(cmd));return}
     const dot=byId("input-dot");
     dot.style.left=(100*point.x/1280)+"%";
     dot.style.top=(100*point.y/800)+"%";
@@ -426,6 +436,12 @@ function stopStream(){
   inputNote("");
   const socket=streamSocket;
   streamSocket=null;
+  if(!byId("native-help").hidden){
+    byId("live-viewport").hidden=false;
+    byId("zoom-login").hidden=false;
+  }
+  byId("native-help").hidden=true;
+  focusReceipt=0;
   if(client){
     try{client.disconnect()}catch{socket?.close(1000,"preview closed")}
   }
@@ -470,13 +486,22 @@ function connectScreen(RFB){
       if(msg.receipt&&msg.receipt===waitingReceipt){
         clearTimeout(receiptTimeout);
         waitingReceipt=0;
-        inputNote(msg.applied?"远端浏览器已接收":"画面已变化，操作未送达",!msg.applied);
+        inputNote(msg.applied?(msg.receipt===focusReceipt?"已选中抖音标签页，可按 Alt + Tab 切换":"远端浏览器已接收"):"画面已变化，操作未送达",!msg.applied);
       }
       if(msg.forReceipt===receipt&&msg.warning){
         const warning={network:"页面有网络请求失败",http:"页面有请求返回错误",script:"页面脚本发生错误"};
         if(warning[msg.warning])inputNote(warning[msg.warning]+"，请核对页面提示",true);
       }
-      if(msg.page){pageNumber=msg.page;cancelPointer();screenPage=0}
+      if(msg.nativeOnly){
+        screenPage=msg.page;
+        byId("native-help").hidden=false;
+        byId("live-viewport").hidden=true;
+        byId("zoom-login").hidden=true;
+        byId("reconnect").hidden=false;
+        screenNote("本机 Chrome 已连接 · 采集使用后台标签");
+        return;
+      }
+      if(msg.page){byId("native-help").hidden=!msg.native;pageNumber=msg.page;cancelPointer();screenPage=0}
       return;
     }
     if(desktopMode)return;
@@ -541,6 +566,7 @@ function displaced(e,press){
 screenStage.onpointerdown=e=>{
   if(e.button!==0||!e.isPrimary||!screenPage||screenImage.hidden)return;
   if(activePointer)cancelPointer();
+  e.preventDefault();
   const origin=point(e);
   const press=activePointer={id:e.pointerId,x:e.clientX,y:e.clientY,origin,last:origin,sent:false};
   try{screenStage.setPointerCapture(e.pointerId)}catch{
@@ -592,6 +618,13 @@ screenImage.addEventListener("wheel",e=>{
 loginModal.oncancel=e=>{e.preventDefault();hideScreen()};
 window.addEventListener("blur",cancelPointer);
 window.addEventListener("pagehide",hideScreen);
+let radarFocusTimer;
+window.addEventListener("focus",()=>{
+  clearTimeout(radarFocusTimer);
+  radarFocusTimer=setTimeout(()=>{
+    if(token&&currentUser&&!document.hidden&&!loginModal.open&&!byId("tab-radar").classList.contains("hidden")&&isManager())checkLogin(true);
+  },500);
+});
 window.addEventListener("storage",event=>{
   if(token&&(event.key==="ktv_token"||event.key===null)&&!localStorage.getItem("ktv_token"))handleLogout();
 });
@@ -603,6 +636,10 @@ document.addEventListener("visibilitychange",async()=>{
   // A temporary switch to another app should not end the desktop lease.
   if(desktopMode){
     if(!document.hidden&&desktopConnected)checkLogin(true);
+    return;
+  }
+  if(!byId("native-help").hidden&&streamSocket){
+    if(!document.hidden)checkLogin(true);
     return;
   }
   if(document.hidden){stopStream();screenNote("暂停显示");return}

@@ -46,6 +46,7 @@ function safeVideo(raw,platform=""){
   return "";
 }
 function contactTools(l){
+  if(l.scene_tags?.startsWith("求职咨询"))return '<div class="contact-panel">求职类咨询 · 请人工核实，不使用订房话术。</div>';
   if(l.demo)return '<div class="contact-panel">历史模拟评论 · 仅供演示，请勿联系。</div>';
   if(l.status==="invalid")return '<div class="contact-panel">已标记无效，停止联系。</div>';
   if(l.status==="won")return '<div class="contact-panel">已成交，已关闭首次私信。</div>';
@@ -445,7 +446,7 @@ async function runRadarTask(id,checked=false) {
   renderTasks();
   taskFeedback(t.auto?"正在读取评论并识别意向，请稍候…":"本次只扫描一次，不会开启定时采集。正在检查作品和评论…");
   try {
-    const res = await api(`/api/radar/tasks/${id}/run?limit=20`, { method: "POST" });
+    const res = await api(`/api/radar/tasks/${id}/run?limit=50`, { method: "POST" });
     taskFeedback(`扫描完成（${res.mode}）。${res.summary||""}新增 ${res.collected} 条线索，其中高意向 ${res.high_intent} 条。${t.auto?"":"定时采集未开启。"}`);
     await loadRadarTasks();
     if(res.high_intent && document.getElementById("radar-pane-browser").classList.contains("hidden"))taskLeads(id);
@@ -1316,7 +1317,7 @@ async function refreshOps(){
     const title=!d.scheduler?"调度已停止":d.overdue?d.overdue+" 项检查超时":!d.active?"自动采集未开启":d.active+" 项定时任务已启用";
     const rows=[["今日读取",d.read+" 条"],["今日读到的新评¹",d.fresh+" 条"],["新增线索",d.added+" 条"],["已去重",d.duplicates+" 条"],["近三天作品",d.pool+" 部"],["累计成交额","¥"+(d.cents/100).toLocaleString("zh-CN")]];
     box.classList.toggle("ops-warning",!!warning);
-    box.innerHTML=`<div class="ops-top"><strong>${title}</strong><span>最近成功扫描　${d.last?taskTime(d.last):"暂无记录"}</span><button class="btn btn-primary btn-sm" onclick="openSegment(1,'all','',true,0,60)">近一小时待联系 ${d.waiting} 人</button><button class="btn btn-secondary btn-sm" onclick="openDue()">到期跟进 ${d.due} 人</button><button class="btn btn-secondary btn-sm" onclick="showTasks()">检查任务</button></div>
+    box.innerHTML=`<div class="ops-top"><strong>${title}</strong><span>近一小时新增有效客户 ${d.hourly} 人 · 平均耗时 ${d.mean_seconds==null?"暂无":d.mean_seconds+" 秒"}</span><span>最近成功扫描　${d.last?taskTime(d.last):"暂无记录"}</span><button class="btn btn-primary btn-sm" onclick="openSegment(1,'all','',true,0,60)">近一小时待联系 ${d.waiting} 人</button><button class="btn btn-secondary btn-sm" onclick="openDue()">到期跟进 ${d.due} 人</button><button class="btn btn-secondary btn-sm" onclick="showTasks()">检查任务</button></div>
       <div class="ops-grid">${rows.map(([k,v])=>`<div>${k}<b>${v}</b></div>`).join("")}</div>
       <details><summary>统计说明与服务状态</summary>今日按北京时间计算，仅统计升级后的扫描。读取次数含重复评论，¹ 指读取时发布不超过一小时。成交额按当前可见客户汇总。<br>本机数据库备份 · ${escapeHtml(d.backup)}　企业微信 · ${escapeHtml(d.delivery)}</details>`;
     box.hidden=false;

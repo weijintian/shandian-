@@ -15,7 +15,7 @@ from pydantic import BaseModel, Field, StrictBool
 from sqlalchemy.orm import Session
 from sqlalchemy import func
 
-from backend.operations import keyword_stats,ScanMetric,WatchPolicy,Follow,History,visible,rotation,send_notice,webhook
+from backend.operations import WorkVolume,rank_activity,WorkActivity,ScanDuration,Acquisition,keyword_stats,ScanMetric,WatchPolicy,Follow,History,visible,rotation,send_notice,webhook
 from fastapi import Request
 from backend.config import settings
 from backend.database import get_db
@@ -259,7 +259,13 @@ def latest_comments(task_id:int,user:User=Depends(require_admin),db:Session=Depe
 class CommentRule(Base):
     __tablename__="radar_comment_rules"
     task_id=Column(Integer,primary_key=True)
-    terms=Column(String(300),default="")
+    terms=Column(String(4096),default="")
+
+
+@router.get("/radar/ktv-keywords")
+def ktv_keywords(_:User=Depends(require_admin)):
+    from backend.agents.ktv_keywords import presets
+    return presets()
 
 
 def match_terms(content,terms):
@@ -267,6 +273,7 @@ def match_terms(content,terms):
     def norm(text):
         return "".join(unicodedata.normalize("NFKC",text).casefold().split())
     text=norm(content)
+    compact=re.sub(r"[\W_]+","",text)
     variants = {
         "订房":("大包","小包","中包","能坐","坐得下","坐下","容纳","有房","有包厢","有包间","有没有包","还有包","空房","预订","订包","能订","定房","定包","留房","空包厢","空包间","想订","想定"),
         "怎么联系":("联系电话","联系方式","电话多少","怎么加你","咋联系","有微信吗","怎么咨询"),
@@ -275,7 +282,7 @@ def match_terms(content,terms):
     }
     words=[w.strip() for w in re.split(r"[,，、;；\n]+",terms) if w.strip()]
     candidates=words+[v for w in words for v in variants.get(norm(w),())]
-    return list(dict.fromkeys(w for w in candidates if norm(w) in text))
+    return list(dict.fromkeys(w for w in candidates if norm(w) in text or (norm(w).isalnum() and norm(w) in compact)))
 
 
 
@@ -509,7 +516,7 @@ def list_monitor_tasks(
         state = task_state(task, source, watch, last)
         rows.append({
             "auto": enabled,
-            "keywords":scores.get(tid,[])[:8],
+            "keywords":scores.get(tid,[])[:12],
             "expand":bool(options.get(tid) and options[tid].expand),
             "state": state,
             "progress": scan_progress.get(tid,"") if state=="scanning" else "",
@@ -625,7 +632,7 @@ async def delete_monitor_task(
             raise HTTPException(404, "任务不存在")
         check_owner(db,task_id,_)
         set_watch(db,task_id,False)
-        for table in (FreshWindow,WatchPolicy,ScanMetric,SchedulePolicy, ScanLog, RecentBatch, CommentRule, SearchWork, AutoSource):
+        for table in (WorkVolume,WorkActivity,Acquisition,FreshWindow,WatchPolicy,ScanMetric,SchedulePolicy, ScanLog, RecentBatch, CommentRule, SearchWork, AutoSource):
             db.query(table).filter_by(task_id=task_id).delete()
         db.delete(task)
         db.commit()
@@ -635,7 +642,7 @@ async def delete_monitor_task(
 @router.post("/radar/tasks/{task_id}/run")
 async def run_monitor_task(
     task_id: int,
-    limit: int = Query(default=6, ge=1, le=20),
+    limit: int = Query(default=6, ge=1, le=50),
     _: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
@@ -699,6 +706,8 @@ async def scan_video(task_id,limit,db,*,scheduled=False):
 
 
 async def _scan_video(task_id,limit,db,scheduled,progress):
+    import time
+    started=time.monotonic()
     task = db.query(MonitorTask).filter(MonitorTask.id == task_id).first()
     if not task:
         raise HTTPException(status_code=404, detail="监控任务不存在")
@@ -713,6 +722,7 @@ async def _scan_video(task_id,limit,db,scheduled,progress):
     if not collector_url and task.task_type!="video" and not (config and task.task_type=="keyword"):
         raise HTTPException(422,"关键词和账号监控需要配置采集节点，请先用指定视频链接")
     searched=[]
+    search_summary=""
     option=db.get(WatchPolicy,task_id)
     query=search_query(task.target_value,task.city_filter or store.city) if task.task_type=="keyword" else ""
     errors=Counter()
@@ -736,11 +746,18 @@ async def _scan_video(task_id,limit,db,scheduled,progress):
                     SearchWork.task_id==task_id,SearchWork.checked>=cutoff).order_by(SearchWork.checked.desc()).limit(120))
                 hot=set(url for url, in db.query(Lead.source_video_url).join(CommentStamp,CommentStamp.lead_id==Lead.id).filter(
                     Lead.source_video_url.in_(list(visited)),Lead.intent_level=="A",CommentStamp.published>=cutoff))
+                visited.expanded_trial=not scheduled
                 visited.featured=sorted(hot,key=visited.get)
+                now=datetime.utcnow()
+                activity=db.query(WorkActivity).filter_by(task_id=task_id).filter(WorkActivity.checked>=cutoff).order_by(WorkActivity.checked).all()
+                volumes={v.url:v for v in db.query(WorkVolume).filter_by(task_id=task_id).filter(WorkVolume.checked>=now-timedelta(days=1))}
+                visited.active=rank_activity(activity,volumes,now)
+                visited.cooling={a.url for a in activity if a.quiet>=2 and a.checked>now-timedelta(minutes=min(360,30*2**min(4,a.quiet-2)))}
                 recent=db.query(ScanMetric.fresh).filter_by(task_id=task_id).order_by(ScanMetric.id.desc()).limit(2).all()
                 visited.stale=len(recent)==2 and not any(x[0] for x in recent)
                 searched,raw_items,errors=await asyncio.get_running_loop().run_in_executor(
                     collector.worker,collector.search_comments,config.owner_id,query,limit,visited,progress)
+                search_summary=getattr(visited,"search_summary","")
             else:
                 progress("正在打开作品并读取评论")
                 source,raw_items=await asyncio.get_running_loop().run_in_executor(
@@ -766,6 +783,20 @@ async def _scan_video(task_id,limit,db,scheduled,progress):
             if canonical not in searched:
                 searched.append(canonical)
         for url in searched:
+            if config and config.mode=="browser":
+                activity=db.get(WorkActivity,(task_id,url)) or WorkActivity(task_id=task_id,url=url,quiet=0)
+                newest=max((stamp for item in raw_items if item.get("source_video_url")==url and
+                    (stamp:=comment_time(item.get("commented_at") or item.get("create_time")))),default=None)
+                activity.checked=datetime.utcnow()
+                if newest and newest>=activity.checked-timedelta(hours=24) and (not activity.newest or newest>activity.newest+timedelta(minutes=1)):
+                    activity.quiet=0
+                else:activity.quiet+=1
+                if newest and (not activity.newest or newest>activity.newest):activity.newest=newest
+                db.add(activity)
+                samples=[item for item in raw_items if item.get("source_video_url")==url]
+                hourly=sum(1 for item in samples if (ts:=comment_time(item.get("commented_at") or item.get("create_time")))
+                           and activity.checked-timedelta(hours=1)<=ts<=activity.checked)
+                db.merge(WorkVolume(task_id=task_id,url=url,checked=activity.checked,total=len(samples),hourly=hourly))
             db.merge(SearchWork(task_id=task_id,url=url,checked=datetime.utcnow()))
         if not raw_items and searched:
             db.commit()
@@ -783,7 +814,7 @@ async def _scan_video(task_id,limit,db,scheduled,progress):
     progress(f"读取 {total} 条，正在筛选和去重")
     if raw_items:
         preview=[]
-        for item in raw_items[:60]:
+        for item in raw_items[:200]:
             text=str(item.get("content") or "")[:4096]
             stamp=comment_time(item.get("commented_at") or item.get("create_time"))
             preview.append(dict(content=text,time_label=str(item.get("time_label") or "")[:40],
@@ -807,7 +838,7 @@ async def _scan_video(task_id,limit,db,scheduled,progress):
         summary+="评论均未匹配，未进入意向分析，可调整评论关键词，"
     stats=dict(read=total,eligible=eligible,excluded_time=total-eligible,matched=len(raw_items),works=len(searched),unread=sum(errors.values()) if errors else 0)
     created_count,high_intent_count=await save_comments(db,store,raw_items,
-        source,task.platform,collector_url,max_new=limit,stats=stats,progress=progress)
+        source,task.platform,collector_url,max_new=limit,stats=stats,progress=progress,attribution=(task_id,query))
     if stats["duplicates"]:
         summary+=f"跳过重复 {stats['duplicates']} 条，"
     if stats["invalid"]:
@@ -823,12 +854,16 @@ async def _scan_video(task_id,limit,db,scheduled,progress):
         if stats["local_reply"]:
             summary+=f"其中本地模板 {stats['local_reply']} 条，"
     if task.task_type=="keyword":
-        summary=f"检查 {len(searched)} 部"+(f"（{detail}）" if detail else "")+" · "+summary
+        summary=(search_summary+" · " if search_summary else "")+f"检查 {len(searched)} 部"+(f"（{detail}）" if detail else "")+" · "+summary
     task.last_run_at = datetime.utcnow()
     task.total_leads = (task.total_leads or 0) + created_count
     if option and option.expand:option.cursor+=1
-    db.add(ScanMetric(task_id=task_id,read=total,fresh=fresh,added=created_count,high=high_intent_count,
-                      duplicates=stats["duplicates"],query=query))
+    metric=ScanMetric(task_id=task_id,read=total,fresh=fresh,added=created_count,high=high_intent_count,
+                      duplicates=stats["duplicates"],query=query)
+    db.add(metric)
+    elapsed=round(time.monotonic()-started,1)
+    summary=f"{elapsed} 秒 · "+summary
+    stats["seconds"]=elapsed
     if window!=60:summary+=f"近1小时 {fresh} 条，"
     stats.update(fresh=fresh,unknown_time=unknown_time)
     if unknown_time:
@@ -840,8 +875,9 @@ async def _scan_video(task_id,limit,db,scheduled,progress):
                 db.add(Alert(kind="stale",ref=task_id))
     elif fresh:
         db.query(Alert).filter_by(kind="stale",ref=task_id).delete()
+    db.flush()
+    db.add(ScanDuration(metric=metric.id,seconds=round(elapsed)))
     db.commit()
-
     return {
         "ok": True,
         "collected": created_count,
@@ -945,7 +981,9 @@ def list_leads(
         query=query.filter(Lead.source_video_url.in_(db.query(SearchWork.url).filter_by(task_id=search_task)))
     if video:
         query=query.filter(Lead.source_video_url==video)
-    if intent_level=="high":
+    if intent_level=="jobs":
+        query=query.filter(Lead.scene_tags.like("求职咨询%"))
+    elif intent_level=="high":
         query=query.filter(Lead.intent_level.in_(["A","B"]))
     elif intent_level and intent_level != "all":
         query = query.filter(Lead.intent_level == intent_level)
@@ -1372,6 +1410,9 @@ async def _poll_videos(wake):
         try:
             with SessionLocal() as db:
                 db.query(Alert).filter(Alert.created<datetime.utcnow()-timedelta(days=7)).delete()
+                db.query(WorkVolume).filter(WorkVolume.checked<datetime.utcnow()-timedelta(days=7)).delete()
+                db.query(WorkActivity).filter(WorkActivity.checked<datetime.utcnow()-timedelta(days=7)).delete()
+                db.query(ScanDuration).filter(~ScanDuration.metric.in_(select(ScanMetric.id).where(ScanMetric.at>=datetime.utcnow()-timedelta(days=30)))).delete(synchronize_session=False)
                 db.query(ScanMetric).filter(ScanMetric.at<datetime.utcnow()-timedelta(days=30)).delete()
                 db.query(ScanLog).filter(ScanLog.ended<datetime.utcnow()-timedelta(days=7)).delete()
                 db.commit()
@@ -1395,7 +1436,7 @@ async def _poll_videos(wake):
                             continue
                         outcome="ok"
                         try:
-                            info=await scan_video(i,20,db,scheduled=True)
+                            info=await scan_video(i,50,db,scheduled=True)
                             result=info.get("summary","")+"新增 {} 条，高意向 {} 条".format(info["collected"],info["high_intent"])
                         except HTTPException as e:
                             db.rollback()
@@ -1433,7 +1474,7 @@ async def _poll_videos(wake):
         await _wait_for_work(wake)
 
 
-async def save_comments(db,store,raw_items,source,platform,collector_url,*,max_new=None,stats=None,progress=None):
+async def save_comments(db,store,raw_items,source,platform,collector_url,*,max_new=None,stats=None,progress=None,attribution=None):
     if stats is None:
         stats={}
     stats.update(duplicates=0,invalid=0,overflow=0,local_intent=0,local_reply=0,drafted=0)
@@ -1514,6 +1555,9 @@ async def save_comments(db,store,raw_items,source,platform,collector_url,*,max_n
             status="pending",
         )
         save_timed_lead(db,lead,published)
+        if attribution and uid not in GUESTS and uid!="self" and published and lead.intent_level in ("A","B") and lead.status=="pending":
+            previous=db.query(Lead.id).filter(Lead.platform==platform,Lead.author_id==uid,Lead.id<lead.id,Lead.intent_level.in_(("A","B"))).first()
+            if not previous:db.add(Acquisition(lead_id=lead.id,task_id=attribution[0],word=attribution[1]))
         created_count += 1
 
     return created_count,high_intent_count
@@ -1565,7 +1609,9 @@ def operations(request:Request,user:User=Depends(get_current_user),db:Session=De
         CommentStamp.published.between(now-timedelta(hours=1),now)),latest=True).count()
     due=db.query(Follow).join(Lead,Lead.id==Follow.lead_id).filter(
         visible(user),Follow.due<=now,~Lead.status.in_(("invalid","won"))).count()
-    return dict(waiting=waiting,due=due,active=len(watches),overdue=overdue,last=latest.isoformat()+"Z" if latest else None,
+    hourly=db.query(Acquisition).join(Lead,Lead.id==Acquisition.lead_id).filter(visible(user),Lead.status!="invalid",Acquisition.at>=now-timedelta(hours=1)).count()
+    mean=db.query(func.avg(ScanDuration.seconds)).join(ScanMetric,ScanMetric.id==ScanDuration.metric).filter(ScanMetric.at>=now-timedelta(hours=1)).scalar()
+    return dict(hourly=hourly,mean_seconds=round(mean,1) if mean is not None else None,waiting=waiting,due=due,active=len(watches),overdue=overdue,last=latest.isoformat()+"Z" if latest else None,
         read=counts[0] or 0,fresh=counts[1] or 0,added=counts[2] or 0,duplicates=counts[3] or 0,
         pool=db.query(SearchWork.url).filter(SearchWork.checked>=now-timedelta(days=3)).distinct().count(),
         cents=amount or 0,backup=getattr(request.app.state,"backup","未检查"),

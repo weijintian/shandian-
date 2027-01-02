@@ -20,7 +20,7 @@ router=APIRouter(prefix="/api/collector")
 worker=ThreadPoolExecutor(max_workers=1)
 STATE_TIMEOUT=5.0
 SELF_PAGE="https://www.douyin.com/user/self"
-from backend.embedded import ActiveTabUnavailable, display,Gesture
+from backend.embedded import ActiveTabUnavailable, display,Gesture,native_chrome
 from fastapi import Response
 
 
@@ -44,7 +44,7 @@ def shutdown():
 def _drive_desktop():
     # Route handlers need the sync Playwright event loop even when the
     # workbench tab is hidden and the operator is in the desktop viewer.
-    if display.desktop is None or display.owner is None:
+    if display.owner is None or (display.desktop is None and not native_chrome()):
         return
     page=display.current(display.owner)
     if page:
@@ -58,8 +58,8 @@ def _drive_desktop():
 async def desktop_events():
     loop=asyncio.get_running_loop()
     while True:
-        if display.desktop is None:
-            await asyncio.sleep(.25)
+        if display.desktop is None and (not native_chrome() or display.owner is None or preview_active()):
+            await asyncio.sleep(.10 if native_chrome() else .25)
         else:
             await loop.run_in_executor(worker,_drive_desktop)
 
@@ -87,7 +87,26 @@ def ambiguous_state(uid):
 
 def current_state(uid):
     try:
-        return detect_page(display.current(uid,active=True))
+        page=display.current(uid,active=True)
+        if native_chrome() and page is not None:
+            attention=display.attention
+            if attention is not None and attention!=page and not attention.is_closed():
+                if detect_page(attention)=="verification":return "verification"
+        state=detect_page(page)
+        if not native_chrome() or state not in ("unknown","logged_in"):return state
+        # Check open official tabs without navigating, focusing or reusing a cached login.
+        candidates=[]
+        for other in list(display.context.pages):
+            if other==page or other.is_closed():continue
+            parsed=urlsplit(other.url)
+            if parsed.scheme!="https" or parsed.hostname not in ("www.douyin.com","douyin.com"):continue
+            if parsed.path=="/user/self" or parsed.path.startswith("/search/"):
+                candidates.append(other)
+        for other in candidates[-4:]:
+            signal=detect_page(other)
+            if signal=="verification":return signal
+            if signal=="logged_in" and state=="unknown":state=signal
+        return state
     except ActiveTabUnavailable:
         return ambiguous_state(uid)
     except HTTPException as exc:
@@ -144,7 +163,7 @@ def run(action,uid,url):
     if not page:
         return state_payload("closed")
     work=work_url(page.url)
-    state=state_payload(detect_page(page),preview_active())
+    state=state_payload(current_state(uid) if native_chrome() else detect_page(page),preview_active())
     state.update(url=work,title=page.title()[:120] if work else "")
     if action=="read":
         if not state["ready"]:
@@ -316,13 +335,17 @@ def load_work_page(tab,url):
         raise blocked("network_error") from None
 
 
+class WorkChanged(HTTPException):
+    def __init__(self):
+        super().__init__(409,"作品页面发生跳转，本次不入库")
+
+
 def auto_read(uid,url,limit):
     """Read in a separate tab without replacing the administrator preview."""
     from backend.public_comments import visible_rows
     if preview_active():
         raise blocked("preview_active")
-    ctx=display.ensure(uid)
-    tab=ctx.new_page()
+    tab=display.scan_tab(uid) if native_chrome() else display.ensure(uid).new_page()
     try:
         load_work_page(tab,target(url))
         tab.wait_for_timeout(2200)
@@ -332,14 +355,17 @@ def auto_read(uid,url,limit):
             if "/user/" in tab.url:
                 raise HTTPException(422,"这是作者主页，请改用具体作品链接")
             raise HTTPException(409,"作品未打开，请检查链接或在采集窗口登录")
+        requested=work_url(url)
+        if requested and requested.split("/")[-1]!=canonical.split("/")[-1]:
+            raise WorkChanged()
         diagnosis={}
         def check_work(page):
             require_page(page)
             if work_url(page.url)!=canonical:
-                raise HTTPException(409,"作品页面发生跳转，本次不入库")
-        items=visible_rows(tab,limit,check_page=check_work,wait_seconds=55,diagnosis=diagnosis)
+                raise WorkChanged()
+        items=visible_rows(tab,limit,check_page=check_work,wait_seconds=90 if limit>=50 else 55,diagnosis=diagnosis)
         if work_url(tab.url)!=canonical:
-            raise HTTPException(409,"作品页面发生跳转，本次不入库")
+            raise WorkChanged()
         if not items:
             raise HTTPException(422,diagnosis.get("reason","未读到可见评论"))
         return canonical,items
@@ -356,7 +382,7 @@ def auto_read(uid,url,limit):
 
 class AutoRequest(BaseModel):
     expand:bool=False
-    terms:str=Field("",max_length=300)
+    terms:str=Field("",max_length=4096)
     kind:str=Field("video",pattern="^(video|keyword)$")
     text:str=Field(min_length=1,max_length=2048)
     mode:str=Field(pattern="^(browser|api)$")
@@ -434,7 +460,7 @@ async def automate(cmd:AutoRequest,user=Depends(local),db=Depends(get_db)):
 def search_results(uid,query):
     if preview_active():
         raise blocked("preview_active")
-    tab=display.ensure(uid).new_page()
+    tab=display.scan_tab(uid) if native_chrome() else display.ensure(uid).new_page()
     try:
         load_work_page(tab,"https://www.douyin.com/search/"+quote(query,safe="")+"?type=video")
         return wait_for_results(tab,require_page)
@@ -474,18 +500,23 @@ def search_comments(uid,keyword,limit,visited,progress=None):
     if not result.links:
         raise HTTPException(422, SEARCH_MESSAGES[result.reason])
     links=result.links
-    from backend.operations import choose
-    selected=choose(links,visited)
+    from backend.operations import prioritize
+    recent=getattr(result,"recent",())
+    selected=prioritize(links,recent,visited)
+    if hasattr(visited,"__dict__"):
+        visited.search_summary=("已点最新发布" if getattr(result,"sorted_latest",False) else "按可见日期排序")+f" · 候选 {len(links)} 部，有日期 {getattr(result,'dated',0)} 部，近三天选中 {sum(u in recent for u in selected)} 部"
     groups=[]
     errors=Counter()
     for index,url in enumerate(selected,1):
         if progress:
             progress(f"搜索找到 {len(links)} 部作品，正在读取第 {index}/{len(selected)} 部的评论，已读 {sum(map(len,groups))} 条")
         try:
-            source,rows=auto_read(uid,url,limit)
+            source,rows=auto_read(uid,url,max(20,limit))
             for item in rows:
                 item["source_video_url"]=source
             groups.append(sorted(rows,key=lambda x:x.get("commented_at",""),reverse=True))
+        except WorkChanged:
+            errors["跳转作品已跳过"]+=1
         except HTTPException as exc:
             if exc.status_code in (409,428,503):
                 raise
@@ -493,7 +524,7 @@ def search_comments(uid,keyword,limit,visited,progress=None):
         except Exception:
             errors["读取页面失败"]+=1
     # Round-robin so the first work cannot consume the entire budget.
-    return selected,[g[i] for i in range(limit) for g in groups if i<len(g)],errors
+    return selected,[g[i] for i in range(max(20,limit)) for g in groups if i<len(g)],errors
 
 
 async def screen_call(fn,*args):

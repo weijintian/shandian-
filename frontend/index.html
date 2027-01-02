@@ -184,16 +184,22 @@
                 <label>检查间隔<select id="auto-minutes"><option value="5">5 分钟</option><option selected value="10">10 分钟</option><option value="15">15 分钟</option><option value="30">30 分钟</option><option value="60">60 分钟</option></select></label>
               </div>
               <label class="ops-option">只分析近期评论 <select id="auto-recent"><option value="5">近 5 分钟</option><option value="15">近 15 分钟</option><option value="30">近 30 分钟</option><option selected value="60">近 1 小时</option><option value="180">近 3 小时</option><option value="1440">近 24 小时</option><option value="0">全部时间</option></select><small>按评论发表时间筛选，时间未知的评论仅在全部时间入库。</small></label>
-              <label id="expand-row" class="ops-option"><input type="checkbox" id="expand-query"> 智能轮换搜索词 <small>不增加每轮检查数量</small></label>
+              <label id="expand-row" class="ops-option"><input type="checkbox" id="expand-query"> 智能轮换搜索词（天津 KTV 含塘沽、滨海新区、开发区） <small>不增加每轮检查数量</small></label>
                 <div class="query-preview" id="search-preview" aria-live="polite"></div>
               <label class="flow-section" for="comment-terms">评论关键词（选填）</label>
-              <input id="comment-terms" maxlength="300" placeholder="例如 多少钱，预约，地址。用逗号分隔，留空分析全部评论">
+              <div class="flex-row" id="ktv-presets">
+                <button type="button" class="btn btn-secondary btn-sm" onclick="addPreset('sales')">＋ 消费咨询 144</button>
+                <button type="button" class="btn btn-secondary btn-sm" onclick="addPreset('jobs')">＋ 求职咨询 71</button>
+                <button type="button" class="btn btn-secondary btn-sm" onclick="addPreset('all')">＋ 全部 215</button>
+              </div>
+              <textarea id="comment-terms" rows="3" maxlength="4096" placeholder="逗号或换行分隔，留空分析全部评论"></textarea>
+              <small>追加时自动去重。求职咨询单独标记，不计入高意向消费。</small>
               <details class="source-options" id="advanced-options">
                 <summary>采集方式　<span id="mode-label">抖音登录账号</span></summary>
                 <label>数据来源<select id="auto-mode" onchange="updatePreview()"><option value="browser">内置浏览器</option><option value="api">授权采集 API</option><option value="public">公开作品</option></select></label>
                 <div id="source-note" class="card-sub"></div>
               </details>
-              <div class="card-sub" id="task-hint">只处理获授权的内容。每轮最多导入 20 条，回复由员工确认发送。</div>
+              <div class="card-sub" id="task-hint">只处理获授权的内容。扫描每轮最多新增 50 条，回复由员工确认发送。</div>
               <div class="flex-row flow-actions">
                 <button class="btn btn-primary" id="auto-start" onclick="startAuto(true)">保存并启动</button>
                 <button class="btn btn-secondary" id="auto-save" onclick="startAuto(false)">仅保存，暂不启动</button>
@@ -291,7 +297,7 @@
                   <option value="all">全部平台</option><option value="douyin">抖音</option><option value="xiaohongshu">小红书</option><option value="kuaishou">快手</option>
                 </select>
                 <select id="filter-intent" style="width:135px;" onchange="loadLeads()">
-                  <option value="all">全部意向等级</option><option value="high">高意向 A + B</option><option value="A">A级 · 强意向</option><option value="B">B级 · 中意向</option><option value="C">C级 · 泛意向</option>
+                  <option value="all">全部意向等级</option><option value="jobs">求职咨询</option><option value="high">高意向 A + B</option><option value="A">A级 · 强意向</option><option value="B">B级 · 中意向</option><option value="C">C级 · 泛意向</option>
                 </select>
                 <select id="filter-status" style="width:135px;" onchange="loadLeads()">
                   <option value="all">全部跟进阶段</option><option value="due">到期跟进</option><option value="reached">已触达及后续</option><option value="retained">已留资及到店</option><option value="pending">待处理</option><option value="contacted">已私信</option><option value="replied">已回复</option><option value="booked">已预约</option><option value="won">已成交</option><option value="wechat_added">已加微/留资</option><option value="visited">已到店核销</option><option value="invalid">无效过滤</option>
@@ -597,6 +603,10 @@
   </header>
   <div id="dm-preview-note" class="contact-panel" hidden></div>
   <p id="login-guide" aria-live="polite"></p>
+  <div id="native-help" hidden style="padding:6px 12px;color:#17489a;background:#eef5ff;border-radius:8px;margin-bottom:6px">
+    <button type="button" class="btn btn-primary btn-sm" id="native-focus">切到本机 Chrome</button>
+    <span>需输入文字或验证码时，请直接在抖音窗口操作。未弹出时按 Alt + Tab 切换，完成后回这里重新检查。</span>
+  </div>
   <section id="desktop-login" aria-label="独立浏览器" hidden>
     <div id="desktop-screen" aria-label="远程 Chrome 画面"></div>
   </section>
@@ -616,10 +626,10 @@
     <button id="continue-after-login" class="btn btn-primary" onclick="continueLogin()" hidden>完成</button>
   </div>
 </dialog>
-<script src="/static/live.js?v=82"></script>
+<script src="/static/live.js?v=92"></script>
 <script src="/static/insights.js?v=8"></script>
-<script src="/static/workflow.js?v=85"></script>
-<script src="/static/app.js?v=85"></script><script src="/static/studio.js?v=85"></script><script src="/static/pictures.js?v=85"></script><dialog id="password-box" onclose="this.querySelector('form').reset();byId('pw-feedback').textContent=''">
+<script src="/static/workflow.js?v=98"></script>
+<script src="/static/app.js?v=98"></script><script src="/static/studio.js?v=85"></script><script src="/static/pictures.js?v=85"></script><dialog id="password-box" onclose="this.querySelector('form').reset();byId('pw-feedback').textContent=''">
 <form onsubmit="changePassword(event)"><h3>修改登录密码</h3>
 <label>当前密码<input type="password" autocomplete="current-password" required id="pw-old"></label>
 <label>新密码（至少 12 位）<input type="password" autocomplete="new-password" minlength="12" maxlength="256" required id="pw-new"></label>
